@@ -126,6 +126,15 @@ class RelayHarness:
                     self.server.receive(req.connection_id, frame)
                 return {"sent": True}
             if name == "scheduler.set":
+                assert api.context == "user"
+                policy = next(
+                    p for p in self.ext.config.permissions if p.id == "scheduler.user"
+                )
+                assert any(
+                    p["handler"] == req.handler
+                    and p["cron_expression"] == req.cron_expression
+                    for p in policy.policies
+                )
                 self.jobs[req.id] = req.enabled
                 return {"scheduleJson": "{}"}
             if name == "utils.currencies.rate":
@@ -136,13 +145,20 @@ class RelayHarness:
 
         return SimpleNamespace(invoke=invoke)
 
-    async def call(self, export, payload=None, user=None):
+    async def call(self, export, payload=None, user=None, expect_error=False):
         from lnbits.core.wasm_ext.api.host import ExtensionHostAPI
         from lnbits.core.wasm_ext.wasm.invoke import _invoke_wasm_extension_export_sync
 
-        context = {"maintain": "schedule", "relay-event": "websocket"}.get(
-            export, "user"
-        )
+        context = "user"
+        if export in {
+            "maintain",
+            "retry-messages",
+            "check-payments",
+            "maintain-profiles",
+        }:
+            context = "schedule"
+        elif export == "relay-event":
+            context = "websocket"
         api = ExtensionHostAPI(
             "tipgram",
             self.ext.config.permissions,
@@ -161,6 +177,9 @@ class RelayHarness:
                 uuid4().hex,
                 self.limits,
             )
+        if expect_error:
+            assert not response["ok"]
+            return response["error"]
         assert response["ok"], response
         while self.closed:
             await self.call(
@@ -423,7 +442,7 @@ async def test_price_conversations(relay):
     await relay.call("maintain")
     assert reader not in relay.sockets
     await relay.call("set-running", {"running": False})
-    assert not relay.sockets and list(relay.jobs.values()) == [False]
+    assert not relay.sockets and not any(relay.jobs.values())
 
 
 @pytest.mark.anyio
@@ -459,7 +478,7 @@ async def test_cached_replies_follow_command_relays(relay):
     assert relay.published(1059, SECOND) == [envelope]
     await relay.frame(["OK", envelope["id"], False, "try again"], SECOND)
     for _ in range(3):
-        await relay.call("maintain")
+        await relay.call("retry-messages")
     assert relay.published(1059, SECOND) == [envelope, envelope]
     assert relay.published(1059) == [envelope]
     assert not relay.published(1059, THIRD)
@@ -472,7 +491,7 @@ async def test_cached_replies_follow_command_relays(relay):
     await relay.frame(ack, THIRD)
     await relay.frame(["EVENT", "chat", rewrapped], RELAY)
     for _ in range(3):
-        await relay.call("maintain")
+        await relay.call("retry-messages")
     assert [len(relay.published(1059, url)) for url in (RELAY, SECOND, THIRD)] == [
         1,
         2,
@@ -490,7 +509,7 @@ async def test_cached_replies_follow_command_relays(relay):
     assert not relay.published(9, THIRD)
 
     relay.now += 901
-    await relay.call("maintain")
+    await relay.call("maintain-profiles")
     await relay.frame(["EVENT", "chat", rewrapped], SECOND)
     await relay.frame(["EVENT", "rooms", post], THIRD)
     assert not relay.published(9, THIRD)
@@ -618,9 +637,9 @@ async def test_personal_inbox_with_public_room_through_relay(relay):
     assert public["pubkey"] == target.to_hex()
     assert any(t[:2] == ["q", post["id"]] for t in public["tags"])
     wraps = relay.published(1059)
-    assert (
-        len({event["id"] for event in wraps}) == 1
-    ), "Expected a private reply alongside the public reply"
+    assert len({event["id"] for event in wraps}) == 1, (
+        "Expected a private reply alongside the public reply"
+    )
     private = await unwrap(alice, wraps[0])
     assert private.sender() == target
     assert private.rumor().content() == "1 BTC = 92,345.67 EUR"
@@ -722,9 +741,28 @@ async def test_wallet_commands_use_verified_authors_and_real_wallets(
     )
     assert payment.success
     event = _wasm_invoice_paid_payload(payment)
-    await relay.call("invoice-paid", event)
-    await relay.call("invoice-paid", event)
+    # Rotating the signer must preserve existing wallet links, pending invoice
+    # bindings, command receipts, the ban list and the four scheduler jobs.
+    blocked = sdk.Keys.generate().public_key().to_bech32()
+    await relay.call("block-user", {"npub": blocked, "blocked": True})
+    directory = (await relay.call("get-users"))["users"]
+    assert {u["npub"] for u in directory} == {npub, alice_npub, blocked}
+    replacement = sdk.Keys.generate()
+    target = replacement.public_key()
+    updated = await relay.call(
+        "save-settings", {**config, "nsec": replacement.secret_key().to_bech32()}
+    )
+    assert updated["npub"] == target.to_bech32() and updated["banned"] == [blocked]
+    assert list(relay.jobs.values()) == [True] * 4
     await relay.call("maintain")
+    await relay.call("maintain")
+    assert (await relay.call("get-users"))["users"] == directory
+    await relay.frame(["EVENT", "rooms", post(bob, "/balance", relay.now + 2)])
+    assert await dm_text(bob) == "Your balance: 885 sats."
+    assert len(await get_wallets(account.id)) == 2
+    await relay.call("invoice-paid", event)
+    await relay.call("invoice-paid", event)
+    await relay.call("check-payments")
     assert await dm_text(alice) == "Your invoice for 15 sats was paid."
 
     # Resolve a Lightning address through the normal host, using an offline payee.
@@ -759,3 +797,285 @@ async def test_wallet_commands_use_verified_authors_and_real_wallets(
     )
     await relay.frame(["EVENT", "chat", rewrapped], SECOND)
     assert callback.await_count == 1
+
+
+@pytest.mark.anyio
+async def test_bot_and_registered_profiles(relay):
+    profile = {
+        "name": "Tipgram",
+        "about": "A test bot",
+        "picture": "https://example.test/bot.png",
+    }
+    alice = sdk.Keys.generate()
+    alice_npub = alice.public_key().to_bech32()
+    operator = sdk.Keys.generate()
+    cfg = {"relays": [RELAY, SECOND], "rooms": [], "profile": profile}
+    original = await relay.call("get-state")
+    invalid = await relay.call(
+        "save-settings", {**cfg, "nsec": alice_npub}, expect_error=True
+    )
+    assert "valid nsec" in invalid and (await relay.call("get-state")) == original
+    assert "picture URL" in await relay.call(
+        "save-settings",
+        {**cfg, "profile": {**profile, "picture": "javascript:alert(1)"}},
+        expect_error=True,
+    )
+    state = await relay.call(
+        "save-settings", {**cfg, "nsec": operator.secret_key().to_bech32()}
+    )
+    assert state["npub"] == operator.public_key().to_bech32()
+    assert state["profile"] == profile and state["profilePending"] == 2
+    assert not state["running"] and "nsec" not in state
+    assert await relay.call("get-users") == {"users": [], "next": None}
+    await relay.call("block-user", {"npub": alice_npub, "blocked": True})
+    await relay.call("maintain-profiles")
+    await relay.call("maintain-profiles")
+    events = [relay.published(0, url)[-1] for url in (RELAY, SECOND)]
+    assert events[0] == events[1]
+    assert json.loads(events[0]["content"]) == profile
+    assert events[0]["pubkey"] == pub(operator)
+    assert sdk.Event.from_json(json.dumps(events[0])).verify()
+    for url in (RELAY, SECOND):
+        await relay.frame(["OK", events[0]["id"], True, ""], url)
+    assert (await relay.call("get-state"))["profilePending"] == 0
+    assert not any(frame[:2] == ["REQ", "chat"] for _, frame in relay.frames)
+    sub = next(
+        frame[1]
+        for _, frame in relay.frames
+        if frame[0] == "REQ" and frame[1].startswith("users-")
+    )
+    good = signed(
+        alice,
+        0,
+        [],
+        json.dumps({"name": "alice", "display_name": "Alice B."}),
+        relay.now,
+    )
+    await relay.frame(["EVENT", sub, {**good, "content": '{"name":"Forged"}'}])
+    impostor = signed(operator, 0, [], '{"name":"Other"}', relay.now)
+    await relay.frame(["EVENT", sub, impostor])
+    assert (await relay.call("get-users"))["users"] == [
+        {"npub": alice_npub, "name": "", "blocked": True}
+    ]
+    await relay.frame(["EVENT", sub, good])
+    await relay.frame(
+        ["EVENT", sub, signed(alice, 0, [], '{"name":"Old"}', relay.now - 1)], SECOND
+    )
+    await relay.frame(["EOSE", sub])
+    await relay.frame(["EOSE", sub], SECOND)
+    await relay.call("maintain-profiles")
+    for query in ("iCe B", alice_npub[9:20].upper()):
+        found = await relay.call("get-users", {"search": query, "blockedOnly": True})
+        assert [user["npub"] for user in found["users"]] == [alice_npub]
+        found = await relay.call("get-users", {"search": query})
+        assert [user["npub"] for user in found["users"]] == [alice_npub]
+    assert (await relay.call("get-users", {"search": "missing"}))["users"] == []
+    await relay.call("get-state")
+    assert not relay.sockets and not any(relay.jobs.values())
+    await relay.call("block-user", {"npub": alice_npub, "blocked": False})
+    assert (await relay.call("get-users"))["users"] == [
+        {"npub": alice_npub, "name": "Alice B.", "blocked": False}
+    ]
+    assert (await relay.call("get-users", user=uuid4().hex))["users"] == []
+
+
+@pytest.mark.anyio
+async def test_directory_indexes_legacy_wallets_without_creating_wallets(relay):
+    from lnbits.core.wasm_ext.storage.crud import storage_set_row
+    from lnbits.helpers import sha256s
+
+    bot = await relay.call("get-state")
+    stable_id = sdk.PublicKey.parse(bot["npub"]).to_hex()
+    old_users = [sdk.Keys.generate().public_key() for _ in range(24)]
+    for key in old_users:
+        await storage_set_row(
+            "tipgram",
+            "wallets",
+            {
+                "id": f"{stable_id}:{key.to_hex()}",
+                "wallet_id": uuid4().hex,
+            },
+            sha256s(relay.user),
+        )
+    expected = sorted(old_users, key=lambda k: k.to_hex())
+    page = await relay.call("get-users")
+    assert page == {"users": [], "next": 0}
+    page = await relay.call("get-users")
+    assert page["next"] == 20
+    assert [u["npub"] for u in page["users"]] == [k.to_bech32() for k in expected[:20]]
+    last = await relay.call("get-users", {"offset": page["next"]})
+    assert last["next"] is None and len(last["users"]) == 4
+    query = expected[-1].to_bech32()[10:26].upper()
+    result = await relay.call("get-users", {"search": query})
+    assert [u["npub"] for u in result["users"]] == [expected[-1].to_bech32()]
+    assert (await relay.call("get-users", {"blockedOnly": True}))["users"] == []
+
+
+@pytest.mark.anyio
+async def test_backlog_and_fuel_trap_do_not_block_reconnect_or_live_price(
+    relay, tmp_path
+):
+    import sqlite3
+
+    from wasmtime import WasmtimeError
+    from lnbits.core.wasm_ext.wasm import host as native_host, invoke
+
+    target = sdk.PublicKey.parse((await relay.call("get-state"))["npub"])
+    peer = sdk.Keys.generate()
+    tags = [["p", target.to_hex()]]
+    await relay.call("save-settings", {"relays": [RELAY], "rooms": []})
+    await relay.call("set-running", {"running": True})
+    bad = await gift(peer, target, tags, "/price", relay.now)
+    original_set = invoke._set_store_fuel
+    original_import = native_host._make_host_import
+    stores = []
+
+    def capture(store, limits):
+        original_set(store, limits)
+        stores[:] = [store]
+
+    def imports(api, name, empty, loop):
+        native = original_import(api, name, empty, loop)
+        if name != "nostr.nip44_decrypt":
+            return native
+
+        def decrypt(store, request):
+            if getattr(request, "ciphertext") == bad["content"]:
+                stores[0].set_fuel(0)
+            return native(store, request)
+
+        return decrypt
+
+    with (
+        patch.object(invoke, "_set_store_fuel", capture),
+        patch.object(native_host, "_make_host_import", imports),
+    ):
+        with pytest.raises(WasmtimeError, match="fuel"):
+            await relay.frame(["EVENT", "chat", bad])
+        # Fill the same owner’s queue to the size seen on the local instance.
+        # Only the first item is deliberately forced to trap.
+        with sqlite3.connect(tmp_path / "ext_tipgram.sqlite3") as db:
+            template = db.execute(
+                "SELECT generation, pending, attempts, expires, origin, __lnbits_owner_id__ "
+                "FROM envelopes"
+            ).fetchone()
+            for i in range(17):
+                event = await gift(peer, target, tags, "hello", relay.now)
+                db.execute(
+                    "INSERT INTO envelopes (id,generation,pending,attempts,expires,origin,"
+                    "__lnbits_owner_id__) VALUES (?,?,?,?,?,?,?)",
+                    (
+                        target.to_hex() + ":" + event["id"] + ":" + RELAY,
+                        *template[:3],
+                        template[3] + i + 1,
+                        RELAY,
+                        template[5],
+                    ),
+                )
+
+                db.execute(
+                    "INSERT INTO messages (id,value_json,__lnbits_owner_id__) VALUES (?,?,?)",
+                    (
+                        target.to_hex() + ":" + event["id"] + ":" + RELAY,
+                        json.dumps(event),
+                        template[5],
+                    ),
+                )
+
+        old = relay.sockets.pop(RELAY)
+        await relay.call("relay-event", {"connectionId": old, "type": "closed"})
+        with pytest.raises(WasmtimeError, match="fuel"):
+            await relay.call("retry-messages")
+        await relay.call("maintain")
+        assert relay.sockets[RELAY] != old
+        # The next command must reply before any other scheduled handler runs.
+        fresh = await gift(peer, target, tags, "/price EUR", relay.now)
+        await relay.frame(["EVENT", "chat", fresh])
+        (response,) = relay.published(1059)
+        assert (await unwrap(peer, response)).rumor().content().endswith(" EUR")
+        await relay.frame(["OK", response["id"], True, ""])
+        await relay.call("retry-messages")
+        await relay.call("retry-messages")
+        with sqlite3.connect(tmp_path / "ext_tipgram.sqlite3") as db:
+            assert db.execute(
+                "SELECT COUNT(*) FROM envelopes WHERE failed"
+            ).fetchone() == (1,)
+            assert db.execute(
+                "SELECT COUNT(*) FROM envelopes WHERE pending"
+            ).fetchone() == (16,)
+
+
+@pytest.mark.anyio
+async def test_upgrade_recovers_existing_schedule_and_legacy_inbox(relay, tmp_path):
+    import sqlite3
+
+    target = sdk.PublicKey.parse((await relay.call("get-state"))["npub"])
+    peer = sdk.Keys.generate()
+    await relay.call("save-settings", {"relays": [RELAY], "rooms": []})
+    event = await gift(peer, target, [["p", target.to_hex()]], "/price", relay.now)
+    with sqlite3.connect(tmp_path / "ext_tipgram.sqlite3") as db:
+        raw, owner = db.execute(
+            "SELECT value_json, __lnbits_owner_id__ FROM bots"
+        ).fetchone()
+        bot = json.loads(raw)
+        bot.pop("splitJobs", None)
+        bot.update(
+            running=True,
+            decrypting=True,
+            inbox=[
+                {
+                    "id": event["id"],
+                    "received": relay.now,
+                    "origin": RELAY,
+                    "slot": 0,
+                    "attempts": 1,
+                }
+            ],
+        )
+        db.execute("UPDATE bots SET value_json=?", (json.dumps(bot),))
+        db.execute(
+            "INSERT INTO messages (id,value_json,__lnbits_owner_id__) VALUES (?,?,?)",
+            (bot["id"] + ":inbox:0", json.dumps(event), owner),
+        )
+    old_job = "tipgram-" + bot["id"]
+    relay.jobs = {old_job: True}
+    await relay.call("get-state")
+    assert relay.jobs == {
+        old_job + suffix: True
+        for suffix in ("", "-retry-messages", "-check-payments", "-maintain-profiles")
+    }
+    await relay.call("maintain")
+    assert not relay.published(1059)
+    await relay.call("retry-messages")
+    (reply,) = relay.published(1059)
+    assert (await unwrap(peer, reply)).rumor().content().endswith(" USD")
+    await relay.frame(["EVENT", "chat", event])
+    assert len(relay.published(1059)) == 1
+
+
+@pytest.mark.anyio
+async def test_unacknowledged_reply_has_bounded_retries_and_accepts_late_ack(
+    relay, tmp_path
+):
+    import sqlite3
+
+    peer = sdk.Keys.generate()
+    room = f"34550:{pub(peer)}:prices"
+    await relay.call("save-settings", {"relays": [RELAY], "rooms": [room]})
+    await relay.call("set-running", {"running": True})
+    event = signed(peer, 9, [["a", room]], "/price", relay.now)
+    await relay.frame(["EVENT", "rooms", event])
+    (response,) = relay.published(9)
+    for _ in range(14):
+        relay.now += 60
+        await relay.call("retry-messages")
+    assert relay.published(9) == [response] * 5
+
+    def delivery():
+        with sqlite3.connect(tmp_path / "ext_tipgram.sqlite3") as db:
+            (raw,) = db.execute("SELECT value_json FROM bots").fetchone()
+        return json.loads(raw)["outgoing"][0]["delivery"][RELAY]
+
+    assert delivery() == "failed"
+    await relay.frame(["OK", response["id"], True, ""])
+    assert delivery() is True

@@ -2,7 +2,7 @@
   "id": "tipgram",
   "name": "Tipgram",
   "short_description": "Lightning tips, invoices, balances and bitcoin prices in Nostr chats.",
-  "version": "0.2.1",
+  "version": "0.3.1",
   "min_lnbits_version": "1.7.1",
   "extension_type": "wasm",
   "admin_only": true,
@@ -42,6 +42,21 @@
         "sync": true
       },
       {
+        "name": "retry-messages",
+        "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "check-payments",
+        "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "maintain-profiles",
+        "visibility": "event",
+        "sync": true
+      },
+      {
         "name": "relay-event",
         "visibility": "event",
         "sync": true
@@ -49,6 +64,16 @@
       {
         "name": "invoice-paid",
         "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "get-users",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "block-user",
+        "visibility": "authenticated",
         "sync": true
       }
     ]
@@ -90,6 +115,18 @@
       "path": "/bot-key",
       "export": "export-bot-key",
       "auth": "user"
+    },
+    {
+      "method": "POST",
+      "path": "/users",
+      "export": "get-users",
+      "auth": "user"
+    },
+    {
+      "method": "PUT",
+      "path": "/user-block",
+      "export": "block-user",
+      "auth": "user"
     }
   ],
   "events": {
@@ -115,11 +152,29 @@
     },
     {
       "id": "scheduler.user",
-      "description": "Reconnect relays and retry replies for your running bot.",
+      "description": "Keep relay connections open, retry messages, check payments and refresh profiles.",
       "policies": [
         {
           "handler": "maintain",
           "cron_expression": "* * * * *",
+          "timezone": "UTC",
+          "max_jobs_per_user": 1
+        },
+        {
+          "handler": "retry-messages",
+          "cron_expression": "* * * * *",
+          "timezone": "UTC",
+          "max_jobs_per_user": 1
+        },
+        {
+          "handler": "check-payments",
+          "cron_expression": "* * * * *",
+          "timezone": "UTC",
+          "max_jobs_per_user": 1
+        },
+        {
+          "handler": "maintain-profiles",
+          "cron_expression": "*/5 * * * *",
           "timezone": "UTC",
           "max_jobs_per_user": 1
         }

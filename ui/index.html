@@ -24,7 +24,7 @@
         <label for="npub">Public key</label>
         <input id="npub" readonly spellcheck="false" />
         <div class="actions">
-          <button type="button" id="copy-key" disabled>Copy bot nsec</button>
+          <button type="button" id="open-settings" disabled>Settings</button>
           <button id="toggle" disabled>Start bot</button>
           <span id="connections"></span>
         </div>
@@ -35,45 +35,105 @@
         <input id="manual-key" readonly spellcheck="false" autocomplete="off" />
         <button type="button" id="hide-key">Done</button>
       </dialog>
-      <section aria-labelledby="settings">
+      <dialog id="settings-dialog" aria-labelledby="settings">
         <h2 id="settings">Settings</h2>
+        <label for="bot-name">Bot name</label>
+        <input id="bot-name" maxlength="120" />
+        <label for="bot-about">Description</label>
+        <textarea id="bot-about" rows="2" maxlength="2000"></textarea>
+        <label for="bot-picture">Picture URL</label>
+        <input
+          id="bot-picture"
+          type="url"
+          maxlength="2048"
+          placeholder="https://…"
+        />
+        <label for="import-key">Replace private key (nsec)</label>
+        <input
+          id="import-key"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Leave blank to keep your key"
+          aria-describedby="key-help"
+        />
+        <p id="key-help">
+          Changing the key keeps wallets, payment history and blocked users.
+          Private groups must invite the new npub.
+        </p>
+        <button type="button" id="copy-key" disabled>Copy current nsec</button>
+        <label for="relays">Relays</label>
+        <p id="relay-help">
+          One to three wss:// URLs, one per line. Include a relay used by each
+          group you want the bot to hear.
+        </p>
+        <textarea
+          id="relays"
+          rows="3"
+          spellcheck="false"
+          aria-describedby="relay-help"
+          placeholder="wss://relay.example.com"
+        ></textarea>
+        <label for="rooms">Public rooms</label>
+        <p id="room-help">
+          One room address per line, in the form 34550:owner-hex:room-name.
+        </p>
+        <textarea
+          id="rooms"
+          rows="2"
+          spellcheck="false"
+          aria-describedby="room-help"
+        ></textarea>
+        <p id="settings-notice" role="status" aria-live="polite"></p>
+        <div class="actions">
+          <button type="button" id="save" disabled>Save settings</button>
+          <button type="button" class="secondary" id="cancel-settings">
+            Cancel
+          </button>
+        </div>
+      </dialog>
+      <section aria-labelledby="users-heading">
+        <h2 id="users-heading">Users</h2>
+        <div class="user-filters">
+          <label
+            >Filter by name or npub
+            <input
+              id="user-filter"
+              type="search"
+              maxlength="200"
+              autocomplete="off"
+            />
+          </label>
+          <label class="checkbox"
+            ><input type="checkbox" id="blocked-only" /> Blocked only</label
+          >
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Npub</th>
+              <th scope="col">Access</th>
+            </tr>
+          </thead>
+          <tbody id="users"></tbody>
+        </table>
+        <p id="users-status" role="status" aria-live="polite">Loading users…</p>
+        <div class="actions" id="user-pages" hidden>
+          <button class="secondary" id="prev-page">Previous</button>
+          <button class="secondary" id="next-page">Next</button>
+        </div>
         <div>
-          <label for="relays">Relays</label>
-          <p id="relay-help">
-            One to three wss:// URLs, one per line. Include a relay used by each
-            group you want the bot to hear.
-          </p>
-          <textarea
-            id="relays"
-            rows="3"
-            required
-            spellcheck="false"
-            aria-describedby="relay-help"
-            placeholder="wss://relay.example.com"
-          ></textarea>
-          <label for="rooms">Public rooms</label>
-          <p id="room-help">
-            One room address per line, in the form 34550:owner-hex:room-name.
-          </p>
-          <textarea
-            id="rooms"
-            rows="2"
-            spellcheck="false"
-            aria-describedby="room-help"
-          ></textarea>
-          <label for="banned">Blocked users</label>
-          <p id="ban-help">
-            One npub per line. Blocked users cannot run commands or receive tips
-            through this bot.
-          </p>
-          <textarea
-            id="banned"
-            rows="3"
-            spellcheck="false"
-            aria-describedby="ban-help"
-          ></textarea>
+          <label for="block-npub">Block an npub</label>
           <div class="actions">
-            <button type="button" id="save" disabled>Save settings</button>
+            <input
+              id="block-npub"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="npub1…"
+              required
+            />
+            <button id="block-new" type="button" disabled>Block</button>
           </div>
         </div>
       </section>

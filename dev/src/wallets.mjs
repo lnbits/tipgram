@@ -30,16 +30,16 @@ function finish(host, entry, reply) {
 }
 
 function walletFor(host, bot, pubkey, encode) {
-  const id = bot.pub + ':' + pubkey
+  const id = bot.id + ':' + pubkey
   const existing = read(host, 'wallets', id)
-  if (existing) return existing.wallet_id
+  if (existing && !existing.manual_only) return existing.wallet_id
   const npub = encode(pubkey)
   // Never recover by display name. Different pubkeys can have the same short name.
-  put(host, 'wallets', {id, wallet_id: ''})
+  put(host, 'wallets', {id, wallet_id: '', npub, manual_only: false})
   const wallet = host.createWallet({
     name: npub.slice(0, 10) + '...' + npub.slice(-5)
   })
-  put(host, 'wallets', {id, wallet_id: wallet.walletId})
+  put(host, 'wallets', {id, wallet_id: wallet.walletId, npub})
   return wallet.walletId
 }
 
@@ -53,7 +53,7 @@ function createInvoice(host, bot, entry, recipient, walletId, memo, notify) {
     extra: [['source_id', entry.id]]
   })
   put(host, 'invoices', {
-    id: bot.pub + ':' + invoice.paymentHash,
+    id: bot.id + ':' + invoice.paymentHash,
     value_json: JSON.stringify({command: entry.id, recipient, walletId, notify})
   })
   return invoice
@@ -64,7 +64,7 @@ export function isBanned(bot, pubkey) {
 }
 
 export function rememberRelay(host, bot, event, origin) {
-  const row = read(host, 'commands', bot.pub + ':' + event)
+  const row = read(host, 'commands', bot.id + ':' + event)
   if (!row) return
   const entry = JSON.parse(row.value_json)
   if (entry.origins.includes(origin)) return
@@ -74,7 +74,7 @@ export function rememberRelay(host, bot, event, origin) {
 
 export function runWalletCommand(api, bot, source, cmd, origin, clock) {
   const {host, encode, lightning} = api
-  const id = bot.pub + ':' + source.id
+  const id = bot.id + ':' + source.id
   const previous = read(host, 'commands', id)
   if (previous) {
     const old = JSON.parse(previous.value_json)
@@ -195,7 +195,7 @@ export function runWalletCommand(api, bot, source, cmd, origin, clock) {
     )
       return finish(host, entry, 'The invoice amount does not match the tip.')
     entry.hash = decoded.paymentHash
-    const local = record(host, 'invoices', bot.pub + ':' + entry.hash)
+    const local = record(host, 'invoices', bot.id + ':' + entry.hash)
     if (local && isBanned(bot, local.recipient))
       return finish(host, entry, 'This recipient is blocked.')
     if (local?.walletId === entry.walletId)
@@ -229,7 +229,7 @@ export function markInvoicePaid(host, bot, event) {
     event.extension !== 'tipgram'
   )
     return
-  const link = record(host, 'invoices', bot.pub + ':' + event.paymentHash)
+  const link = record(host, 'invoices', bot.id + ':' + event.paymentHash)
   if (
     !link?.notify ||
     link.walletId !== event.walletId ||
@@ -265,39 +265,46 @@ function nextDue(host, status, clock) {
 }
 
 export function maintainPayments(host, bot, clock, notify) {
-  const interrupted = nextDue(host, 'processing', clock)
-  if (interrupted) {
-    interrupted.reply =
-      'This command was interrupted before payment. Send a new command to try again.'
-    interrupted.notice = interrupted.reply
-    writeCommand(host, interrupted, 'notify')
+  // Rotate the starting status so a busy deposit queue cannot starve tip checks.
+  const statuses = ['notify', 'checking', 'awaiting', 'processing']
+  const start = Math.floor(clock / 60) % statuses.length
+  let entry, stage
+  for (let i = 0; i < statuses.length; i++) {
+    stage = statuses[(start + i) % statuses.length]
+    entry = nextDue(host, stage, clock)
+    if (entry) break
   }
-  const notice = nextDue(host, 'notify', clock)
-  if (notice) {
-    if (isBanned(bot, notice.sender) || notify(notice)) {
-      notice.notified = true
-      delete notice.notice
-      writeCommand(host, notice, 'done')
-    } else writeCommand(host, notice, 'notify', clock + 60)
-  }
-  // Recover a settlement event missed while LNbits or the bot was offline.
-  const deposit = nextDue(host, 'awaiting', clock)
-  if (deposit) {
-    writeCommand(host, deposit, 'awaiting', clock + 600)
-    const status = host.refreshPayment({
-      walletId: deposit.walletId,
-      checkingId: deposit.hash
-    })
-    if (status.paymentHash === deposit.hash && !status.pending) {
-      if (status.success) {
-        deposit.notice =
-          'Your invoice for ' + deposit.amount + ' sats was paid.'
-        writeCommand(host, deposit, 'notify')
-      } else writeCommand(host, deposit, 'done')
-    }
-  }
-  const entry = nextDue(host, 'checking', clock)
   if (!entry) return
+  if (stage === 'processing') {
+    entry.reply =
+      'This command was interrupted before payment. Send a new command to try again.'
+    entry.notice = entry.reply
+    writeCommand(host, entry, 'notify')
+    return
+  }
+  if (stage === 'notify') {
+    writeCommand(host, entry, 'notify', clock + 60)
+    if (isBanned(bot, entry.sender) || notify(entry)) {
+      entry.notified = true
+      delete entry.notice
+      writeCommand(host, entry, 'done')
+    }
+    return
+  }
+  if (stage === 'awaiting') {
+    writeCommand(host, entry, 'awaiting', clock + 600)
+    const status = host.refreshPayment({
+      walletId: entry.walletId,
+      checkingId: entry.hash
+    })
+    if (status.paymentHash === entry.hash && !status.pending) {
+      if (status.success) {
+        entry.notice = 'Your invoice for ' + entry.amount + ' sats was paid.'
+        writeCommand(host, entry, 'notify')
+      } else writeCommand(host, entry, 'done')
+    }
+    return
+  }
   // Move this row behind other checks before any host call that might trap.
   entry.missedChecks = (entry.missedChecks || 0) + 1
   const nextCheck = clock + Math.min(3600, (entry.checks || 1) * 60)

@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 4,
   "tables": {
     "bots": {
       "fields": [
@@ -34,6 +34,46 @@
         {
           "name": "wallet_id",
           "type": "string"
+        },
+        {
+          "name": "manual_only",
+          "type": "boolean",
+          "default": false
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "profile_at",
+          "type": "integer",
+          "default": 0
+        },
+        {
+          "name": "profile_id",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "lookup_after",
+          "type": "integer",
+          "default": 0
+        },
+        {
+          "name": "about",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "picture",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "npub",
+          "type": "string",
+          "default": ""
         }
       ]
     },
@@ -66,6 +106,39 @@
         {
           "name": "value_json",
           "type": "string"
+        }
+      ]
+    },
+    "envelopes": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "generation",
+          "type": "integer"
+        },
+        {
+          "name": "pending",
+          "type": "boolean"
+        },
+        {
+          "name": "attempts",
+          "type": "integer"
+        },
+        {
+          "name": "expires",
+          "type": "integer"
+        },
+        {
+          "name": "origin",
+          "type": "string"
+        },
+        {
+          "name": "failed",
+          "type": "boolean",
+          "default": false
         }
       ]
     }

@@ -9,6 +9,22 @@ import {
   maintainPayments,
   rememberRelay
 } from './wallets.mjs'
+import {
+  cleanProfile,
+  emptyProfile,
+  listUsers,
+  indexLegacyWallets,
+  registerManualUser,
+  prepareLookup,
+  receiveProfile,
+  seedBlocked
+} from './profiles.mjs'
+import {
+  acceptEnvelope,
+  finishEnvelope,
+  retryEnvelope,
+  cleanEnvelopes
+} from './envelopes.mjs'
 import {setSchedule} from 'lnbits:extension/scheduler'
 import {
   hexKey,
@@ -18,6 +34,7 @@ import {
   parseCommand,
   helpText,
   nostrPubkey,
+  nostrSecret,
   quoteText,
   openGift,
   verified,
@@ -52,6 +69,7 @@ function readBot(create = false) {
   const row = JSON.parse(page.rowsJson)[0]
   if (row) {
     const bot = JSON.parse(row.value_json)
+    bot.id = row.id
     // Older room/group replies recorded one origin. Older DMs recorded none.
     for (const item of bot.outgoing) {
       if (!item.delivery)
@@ -63,6 +81,7 @@ function readBot(create = false) {
   const {publicKey: pub, privateKey: secret} = crypto.generateKeypair()
   const npub = crypto.encodeNip19({prefix: 'npub', value: pub}).encoded
   const bot = {
+    id: pub,
     pub,
     secret,
     npub,
@@ -87,7 +106,7 @@ function readBot(create = false) {
 function save(bot) {
   host.storageSet({
     table: 'bots',
-    dataJson: json({id: bot.pub, value_json: json(bot)})
+    dataJson: json({id: bot.id, value_json: json(bot)})
   })
 }
 
@@ -98,7 +117,7 @@ function storeMessage(bot, queue, event) {
   const used = new Set(entries.map(item => item.slot))
   let slot = 0
   while (used.has(slot)) slot++
-  const id = bot.pub + ':' + queue + ':' + slot
+  const id = bot.id + ':' + queue + ':' + slot
   host.storageSet({
     table: 'messages',
     dataJson: json({id, value_json: json(event)})
@@ -107,7 +126,7 @@ function storeMessage(bot, queue, event) {
 }
 
 function readMessage(bot, queue, item) {
-  const id = bot.pub + ':' + queue + ':' + item.slot
+  const id = bot.id + ':' + queue + ':' + item.slot
   const row = host.storageGet({table: 'messages', id}).dataJson
   if (!row) return null
   const event = JSON.parse(JSON.parse(row).value_json)
@@ -117,6 +136,8 @@ function readMessage(bot, queue, item) {
 function state(bot) {
   return {
     npub: bot.npub,
+    profile: bot.profile || emptyProfile,
+    profilePending: bot.publishTo?.length || 0,
     running: bot.running,
     relays: bot.relays,
     rooms: bot.rooms,
@@ -133,7 +154,76 @@ function state(bot) {
 }
 
 export function getState() {
-  return ok(state(readBot(true)))
+  const bot = readBot(true)
+  if (!bot.splitJobs && bot.relays.length) {
+    prune(bot, now())
+    schedule(bot, bot.running)
+  }
+  if (
+    !bot.running &&
+    bot.profileJob &&
+    !hasMetadataWork(bot) &&
+    !Object.keys(bot.sockets).length
+  )
+    scheduleProfile(bot, false)
+  return ok(state(bot))
+}
+
+export function getUsers(input) {
+  const {
+    offset = 0,
+    limit = 20,
+    search = '',
+    blockedOnly = false
+  } = JSON.parse(input)
+  if (
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 32 ||
+    typeof search !== 'string' ||
+    search.length > 200 ||
+    typeof blockedOnly !== 'boolean'
+  )
+    return fail('Invalid user list filter or page.')
+  const bot = readBot(true)
+  if ((bot.banCursor || 0) < (bot.banned || []).length) {
+    const more = seedBlocked(host, bot, encode)
+    save(bot)
+    if (more) return ok({users: [], next: offset})
+  }
+  if (!bot.directoryReady) {
+    bot.directoryReady = indexLegacyWallets(host, bot, encode)
+    save(bot)
+    if (!bot.directoryReady) return ok({users: [], next: offset})
+  }
+  return ok(
+    listUsers(host, bot, {
+      offset,
+      limit,
+      search: search.trim().toLowerCase(),
+      blockedOnly
+    })
+  )
+}
+
+export function blockUser(input) {
+  const {npub, blocked} = JSON.parse(input)
+  const pub =
+    typeof npub === 'string' && /^npub1/i.test(npub) && nostrPubkey(npub)
+  if (!pub || typeof blocked !== 'boolean')
+    return fail('Enter a valid user npub.')
+  const bot = readBot(true)
+  if (blocked) registerManualUser(host, bot, pub, encode)
+  const previous = bot.banned || []
+  bot.banned = blocked
+    ? [...new Set([...previous, pub])]
+    : previous.filter(key => key !== pub)
+  bot.banCursor = 0
+  save(bot)
+  if (blocked && bot.relays.length) startMetadata(bot)
+  return ok(state(bot))
 }
 
 export function exportBotKey() {
@@ -165,16 +255,39 @@ export function setGroupSubscription(input) {
   return ok(state(bot))
 }
 
-function schedule(bot, enabled) {
+const profileJob = 'maintain-profiles'
+
+function setJob(bot, handler, enabled) {
+  // Keep the installed job ID and handler for relay recovery on upgrade.
+  const id = 'tipgram-' + bot.id + (handler === 'maintain' ? '' : '-' + handler)
   setSchedule({
-    id: 'tipgram-' + bot.pub,
-    handler: 'maintain',
-    cronExpression: '* * * * *',
-    timezone: 'UTC',
-    payloadJson: '{}',
+    id,
+    handler,
     enabled,
-    scope: 'user'
+    scope: 'user',
+    payloadJson: '{}',
+    timezone: 'UTC',
+    cronExpression: handler === profileJob ? '*/5 * * * *' : '* * * * *'
   })
+}
+
+function hasMetadataWork(bot) {
+  return !!(bot.publishTo?.length || bot.lookup?.relays.length)
+}
+
+function scheduleProfile(bot, enabled) {
+  setJob(bot, profileJob, enabled)
+  bot.profileJob = enabled
+  save(bot)
+}
+
+function schedule(bot, running) {
+  for (const handler of ['maintain', 'retry-messages', 'check-payments'])
+    setJob(bot, handler, running)
+  setJob(bot, profileJob, running || hasMetadataWork(bot))
+  bot.profileJob = running || hasMetadataWork(bot)
+  bot.splitJobs = true
+  save(bot)
 }
 
 function sign(bot, event) {
@@ -201,7 +314,7 @@ function advertise(bot) {
 }
 
 export function saveSettings(input) {
-  const {relays, rooms, banned} = JSON.parse(input)
+  const {relays, rooms, banned, profile, nsec} = JSON.parse(input)
   if (!Array.isArray(relays) || relays.length > 3 || !relays.every(relayUrl))
     return fail(
       'Enter one to three wss:// relay URLs (up to 128 characters each).'
@@ -213,6 +326,15 @@ export function saveSettings(input) {
   const bot = readBot(true)
   if (bot.running && !relays.length)
     return fail('Stop the bot before removing all relays.')
+  const nextProfile =
+    profile === undefined ? bot.profile : cleanProfile(profile)
+  if (profile !== undefined && !nextProfile)
+    return fail(
+      'Enter a name of up to 120 characters, a description of up to 2,000 characters, and an HTTP or HTTPS picture URL.'
+    )
+  const secret =
+    nsec === undefined || nsec === '' ? bot.secret : nostrSecret(nsec)
+  if (!secret) return fail('Enter a valid nsec private key.')
   if (banned !== undefined) {
     if (
       !Array.isArray(banned) ||
@@ -225,12 +347,65 @@ export function saveSettings(input) {
     )
       return fail('Enter one valid npub per line in Blocked users.')
     bot.banned = [...new Set(banned.map(nostrPubkey))]
+    bot.banCursor = 0
   }
   const nextRelays = [...new Set(relays.map(relayUrl))]
-  if (json(nextRelays) !== json(bot.relays)) {
-    bot.relays = nextRelays
-    advertise(bot)
+  const previousRelays = bot.relays
+  const changedKey = secret !== bot.secret
+  if (changedKey) {
+    const pub = crypto.getPublicKey({privateKey: secret}).publicKey
+    const close = [
+      ...Object.values(bot.sockets).map(s => s.id),
+      bot.groupReader?.id
+    ].filter(Boolean)
+    Object.assign(bot, {
+      pub,
+      npub: encode(pub),
+      secret,
+      since: now(),
+      groups: {},
+      retired: [],
+      sockets: {},
+      inbox: [],
+      outgoing: [],
+      wraps: {},
+      seen: {},
+      inboxGeneration: (bot.inboxGeneration || 0) + 1,
+      decrypting: false,
+      groupReader: null,
+      groupClosing: null,
+      lookup: null,
+      advertisement: null,
+      profileEvent: null
+    })
+    // Commit the new signer and its empty subscriptions together. The original
+    // storage and scheduler ID continues to own all financial records.
+    bot.closeOnRotate = [...(bot.closeOnRotate || []), ...close]
   }
+  bot.relays = nextRelays
+  const relaysChanged = json(nextRelays) !== json(previousRelays)
+  if (changedKey || relaysChanged) advertise(bot)
+  if (
+    nextProfile &&
+    (json(nextProfile) !== json(bot.profile) || !bot.profileEvent)
+  ) {
+    bot.profile = nextProfile
+    bot.profileEvent = sign(bot, {
+      kind: 0,
+      created_at: Math.max(now(), (bot.profileEvent?.created_at || 0) + 1),
+      content: json(nextProfile),
+      tags: []
+    })
+    bot.publishTo = [...nextRelays]
+  } else if (bot.profileEvent) {
+    bot.publishTo = nextRelays.filter(
+      url => !previousRelays.includes(url) || bot.publishTo?.includes(url)
+    )
+  }
+  if (bot.lookup)
+    bot.lookup.relays = bot.lookup.relays.filter(url =>
+      nextRelays.includes(url)
+    )
   const removedRooms = bot.rooms.length > 0 && rooms.length === 0
   bot.rooms = [...new Set(rooms)]
   for (const item of bot.outgoing) {
@@ -241,8 +416,22 @@ export function saveSettings(input) {
   prune(bot, now())
   bot.inbox = bot.inbox.filter(item => bot.relays.includes(item.origin))
   save(bot)
+  closeOldIdentity(bot)
   if (bot.running) refresh(bot, removedRooms)
+  if (
+    bot.relays.length &&
+    (bot.publishTo?.length || bot.banned?.length || changedKey || relaysChanged)
+  )
+    startMetadata(bot)
   return ok(state(bot))
+}
+
+function closeOldIdentity(bot) {
+  while (bot.closeOnRotate?.length) {
+    const connectionId = bot.closeOnRotate.shift()
+    save(bot)
+    host.websocketClose({connectionId})
+  }
 }
 
 function closeSocket(bot, url) {
@@ -260,11 +449,15 @@ export function setRunning(input) {
     return fail('Save at least one relay first.')
   if (running) {
     schedule(bot, true)
-    if (!bot.running) bot.since = now()
+    if (!bot.running) {
+      bot.since = now()
+      for (const socket of Object.values(bot.sockets)) socket.resubscribe = true
+    }
     bot.running = true
     save(bot)
     connectNext(bot)
   } else {
+    if (bot.running) bot.inboxGeneration = (bot.inboxGeneration || 0) + 1
     bot.running = false
     bot.inbox = []
     for (const item of bot.outgoing) item.expires = 0
@@ -284,6 +477,7 @@ function send(socket, message) {
 function subscribe(bot, url) {
   const socket = bot.sockets[url]
   if (!socket?.id || !bot.relays.includes(url)) return
+  if (!bot.running) return
   // A still-current personal invitation may be older than the command window.
   send(socket, ['REQ', 'chat', {kinds: [1059], '#p': [bot.pub], limit: 64}])
   if (bot.rooms.length)
@@ -380,6 +574,60 @@ function authenticate(bot, socket, url, challenge, privateKey) {
   send(socket, ['AUTH', event])
 }
 
+function sendMetadata(bot, url, force = false) {
+  const socket = bot.sockets[url]
+  if (!socket?.id || !bot.relays.includes(url)) return
+  if (bot.profileEvent && bot.publishTo?.includes(url))
+    send(socket, ['EVENT', bot.profileEvent])
+  const lookup = bot.lookup
+  const sub = lookup?.relays.includes(url) ? lookup.id : null
+  if (socket.lookup && socket.lookup !== sub)
+    send(socket, ['CLOSE', socket.lookup])
+  if (sub && (force || socket.lookup !== sub))
+    send(socket, [
+      'REQ',
+      sub,
+      ...lookup.authors.map(author => ({
+        kinds: [0],
+        authors: [author],
+        limit: 1
+      }))
+    ])
+  if ((socket.lookup || null) !== sub) {
+    socket.lookup = sub
+    save(bot)
+  }
+}
+
+function startMetadata(bot) {
+  if (!bot.running && !bot.profileJob) scheduleProfile(bot, true)
+  seedBlocked(host, bot, encode)
+  prepareLookup(host, bot, now())
+  save(bot)
+  if (!bot.running) return
+  for (const url of bot.relays) sendMetadata(bot, url)
+}
+
+// When chat is stopped, open a personal connection only long enough to finish
+// the operator's metadata request. Chat subscriptions are enabled by Start bot.
+function maintainStopped(bot) {
+  const pending = bot.relays.filter(
+    url => bot.publishTo?.includes(url) || bot.lookup?.relays.includes(url)
+  )
+  for (const url of Object.keys(bot.sockets))
+    if (!pending.includes(url)) closeSocket(bot, url)
+  if (!pending.length) return
+  const url = pending[(bot.metaCursor || 0) % pending.length]
+  bot.metaCursor = (bot.metaCursor || 0) + 1
+  save(bot)
+  const id = host.websocketOpen({url, name: url}).connectionId
+  if (id !== bot.sockets[url]?.id) {
+    bot.sockets[url] = {id}
+    save(bot)
+  }
+  sendMetadata(bot, url, true)
+}
+
 function refresh(bot, removedRooms) {
   for (const url of bot.relays) {
     if (!bot.sockets[url]?.id) continue
@@ -403,18 +651,22 @@ function deliver(bot, url, entries = bot.outgoing) {
     socket.nextDelivery = (start + batch.length) % pending.length
     save(bot)
   }
-  for (const item of batch) {
-    const event = readMessage(bot, 'outgoing', item)
-    if (event) send(socket, ['EVENT', event])
-  }
+  for (const item of batch) publishCached(bot, socket, item)
+}
+
+function publishCached(bot, socket, item) {
+  const event = readMessage(bot, 'outgoing', item)
+  if (event) send(socket, ['EVENT', event])
 }
 
 function connectNext(bot) {
   const index = bot.cursor % bot.relays.length
   const url = bot.relays[index]
-  bot.cursor = index + 1
   // Advance before I/O so an unreachable relay cannot starve the others.
-  save(bot)
+  if (bot.cursor !== index + 1) {
+    bot.cursor = index + 1
+    save(bot)
+  }
   for (const active of Object.keys(bot.sockets)) {
     if (!bot.relays.includes(active)) closeSocket(bot, active)
   }
@@ -425,7 +677,6 @@ function connectNext(bot) {
     subscribe(bot, url)
     send(bot.sockets[url], ['EVENT', bot.advertisement])
   }
-  deliver(bot, url)
 }
 
 function prune(bot, clock) {
@@ -435,7 +686,7 @@ function prune(bot, clock) {
     if (item.expires > clock || deleted >= 8) return true
     host.storageDelete({
       table: 'messages',
-      id: bot.pub + ':outgoing:' + item.slot
+      id: bot.id + ':outgoing:' + item.slot
     })
     deleted++
     return false
@@ -446,40 +697,111 @@ function prune(bot, clock) {
       if (expires <= clock) delete entries[id]
 }
 
+// Each scheduled export gets its own WASM fuel allowance and the same owner lock.
 export function maintain() {
   const bot = readBot()
-  if (!bot) return ok({})
-  if (!bot.running) {
-    for (const url of Object.keys(bot.sockets)) closeSocket(bot, url)
+  if (bot?.running) {
+    closeOldIdentity(bot)
+    connectNext(bot)
+    advanceGroupReader(bot, true)
+  }
+  return ok({})
+}
+
+export function retryMessages() {
+  const bot = readBot()
+  if (!bot?.running) return ok({})
+  const clock = now()
+  const pending = bot.outgoing.flatMap(item =>
+    Object.keys(item.delivery)
+      .filter(
+        url =>
+          item.expires > clock &&
+          item.delivery[url] === false &&
+          bot.sockets[url]?.id &&
+          !(item.retries?.[url]?.after > clock)
+      )
+      .map(url => ({item, url}))
+  )
+  // Alternate inbound and outbound, and advance before potentially trapping.
+  if (pending.length && !bot.retryIncoming) {
+    const i = (bot.retryCursor || 0) % pending.length
+    const {item, url} = pending[i]
+    item.retries ||= {}
+    const attempts = (item.retries[url]?.attempts || 0) + 1
+    item.retries[url] = {attempts, after: clock + 60 * 2 ** (attempts - 1)}
+    if (attempts >= 4) item.delivery[url] = 'failed'
+    bot.retryIncoming = true
+    bot.retryCursor = i + 1
+    save(bot)
+    publishCached(bot, bot.sockets[url], item)
     return ok({})
   }
-  prune(bot, now())
-  // Repair the connection before retrying a failed decryption. A trapped
-  // WebSocket callback causes LNbits to close that connection.
-  const repairFirst = !!bot.decrypting
-  if (repairFirst) {
-    bot.decrypting = false
+  if (bot.retryIncoming) {
+    bot.retryIncoming = false
     save(bot)
-    connectNext(bot)
   }
-  // Live delivery handles one envelope per callback. This job retries one
-  // interrupted envelope per run to stay within the invocation fuel budget.
-  if (bot.inbox.length) {
-    const item = bot.inbox[0]
-    if (item.attempts) bot.inbox.shift()
-    else item.attempts = 1
-    bot.decrypting = true
+  // Drain one old-format inbox entry per run after upgrading from 0.3.0.
+  const legacy = bot.inbox[0]
+  if (legacy) {
+    bot.inbox.shift()
+    // Older versions saved bodies in numbered slots. Record the new retry
+    // receipt before removing the legacy pointer so upgrades can resume.
+    if (
+      legacy.received + WINDOW > clock &&
+      bot.relays.includes(legacy.origin)
+    ) {
+      const event = readMessage(bot, 'inbox', legacy)
+      if (event) {
+        const row = acceptEnvelope(
+          host,
+          bot,
+          event,
+          legacy.origin,
+          legacy.received,
+          WINDOW,
+          legacy.attempts ? 2 : 1
+        )
+        save(bot)
+        if (row) {
+          processGift(bot, event, legacy.origin)
+          finishEnvelope(host, row)
+        }
+        return ok({})
+      }
+    }
     save(bot)
-    const event = readMessage(bot, 'inbox', item)
-    if (event) processGift(bot, event, item.origin)
-    if (bot.inbox[0] === item) bot.inbox.shift()
-    bot.decrypting = false
-    save(bot)
+  } else
+    retryEnvelope(host, bot, clock, (event, origin) =>
+      processGift(bot, event, origin)
+    )
+  return ok({})
+}
+
+export function checkPayments() {
+  const bot = readBot()
+  if (bot?.running)
+    maintainPayments(host, bot, now(), entry => deliverNotice(bot, entry))
+  return ok({})
+}
+
+export function maintainProfiles() {
+  const bot = readBot()
+  if (
+    !bot ||
+    (!bot.running && !hasMetadataWork(bot) && !Object.keys(bot.sockets).length)
+  )
+    return ok({})
+  const clock = now()
+  cleanEnvelopes(host, clock)
+  prune(bot, clock)
+  if (bot.running || hasMetadataWork(bot)) {
+    seedBlocked(host, bot, encode)
+    prepareLookup(host, bot, clock)
   }
   save(bot)
-  if (!repairFirst) connectNext(bot)
-  advanceGroupReader(bot, true)
-  maintainPayments(host, bot, now(), entry => deliverNotice(bot, entry))
+  if (!bot.running) maintainStopped(bot)
+  else for (const url of bot.relays) sendMetadata(bot, url, true)
   return ok({})
 }
 
@@ -545,7 +867,11 @@ function reply(bot, source, context) {
   const cmd = parseCommand(source.content, bot.npub, bot.pub)
   if (!cmd) return
   const blocked = cmd.recipient && isBanned(bot, cmd.recipient)
-  prune(bot, clock)
+  if (
+    bot.outgoing.length >= MAX_PENDING ||
+    Object.keys(bot.seen).length >= MAX_CACHED
+  )
+    prune(bot, clock)
   const cached = bot.outgoing.filter(
     item => item.command === source.id && item.expires > clock
   )
@@ -560,7 +886,7 @@ function reply(bot, source, context) {
     return
   }
   if (
-    bot.seen[source.id] ||
+    bot.seen[source.id] > clock ||
     source.created_at < Math.max(bot.since, clock - WINDOW) ||
     source.created_at > clock + 60
   )
@@ -728,33 +1054,13 @@ function handleEvent(bot, url, event, reader) {
     const target = single(event, 'p')
     if (target !== (reader ? reader.key : bot.pub)) return
     const receipt = (reader ? reader.key + ':' : '') + event.id + ':' + url
-    if (
-      bot.wraps[receipt] > clock ||
-      event.content.length > 24000 ||
-      !verified(crypto, event)
+    if (bot.wraps[receipt] > clock || event.content.length > 24000) return
+    const row = acceptEnvelope(host, bot, event, url, clock, WINDOW, 1, () =>
+      verified(crypto, event)
     )
-      return
-    prune(bot, clock)
-    if (bot.inbox.length >= 24 || Object.keys(bot.wraps).length >= 256) return
-    const item = {
-      ...storeMessage(bot, 'inbox', event),
-      origin: url,
-      received: clock
-    }
-    bot.wraps[receipt] = clock + WINDOW
-    bot.inbox.push(item)
-    // Defer input during recovery. Otherwise a valid command gets an immediate reply.
-    if (bot.decrypting) {
-      save(bot)
-      return
-    }
-    bot.decrypting = true
-    item.attempts = 1
-    save(bot)
+    if (!row) return
     processGift(bot, event, url)
-    bot.inbox = bot.inbox.filter(pending => pending !== item)
-    bot.decrypting = false
-    save(bot)
+    finishEnvelope(host, row)
   }
 }
 
@@ -789,7 +1095,6 @@ export function relayEvent(input) {
   }
   if (reader && !currentGroup(bot, reader)) return ok({})
   if (
-    !bot.running ||
     message.type !== 'message' ||
     typeof message.text !== 'string' ||
     message.text.length > 32000
@@ -803,6 +1108,35 @@ export function relayEvent(input) {
   }
   if (!Array.isArray(frame)) return ok({})
   const socket = reader || bot.sockets[url]
+  if (
+    !reader &&
+    bot.lookup &&
+    socket.lookup === bot.lookup.id &&
+    frame[1] === bot.lookup.id
+  ) {
+    if (frame[0] === 'EVENT') receiveProfile(host, crypto, bot, frame[2])
+    if (frame[0] === 'EOSE' || frame[0] === 'CLOSED') {
+      if (frame[0] === 'EOSE') {
+        send(socket, ['CLOSE', bot.lookup.id])
+        bot.lookup.relays = bot.lookup.relays.filter(relay => relay !== url)
+        if (!bot.lookup.relays.length) bot.lookup = null
+      }
+      delete socket.lookup
+      save(bot)
+    }
+    return ok({})
+  }
+  if (
+    !reader &&
+    frame[0] === 'OK' &&
+    frame[1] === bot.profileEvent?.id &&
+    frame[2] === true
+  ) {
+    bot.publishTo = (bot.publishTo || []).filter(relay => relay !== url)
+    save(bot)
+    return ok({})
+  }
+  if (!bot.running && !['AUTH', 'OK'].includes(frame[0])) return ok({})
   const sub = reader ? reader.sub : 'chat'
   const publicSub = reader ? sub + '-profile' : 'rooms'
   if (
@@ -869,13 +1203,15 @@ export function relayEvent(input) {
       } else {
         save(bot)
         subscribe(bot, url)
-        if (bot.relays.includes(url)) send(socket, ['EVENT', bot.advertisement])
-        deliver(bot, url)
+        if (bot.running && bot.relays.includes(url))
+          send(socket, ['EVENT', bot.advertisement])
+        sendMetadata(bot, url, true)
       }
     } else if (!reader) {
       const item = bot.outgoing.find(item => item.id === frame[1])
-      if (item && item.delivery[url] === false) {
+      if (item && url in item.delivery && item.delivery[url] !== true) {
         item.delivery[url] = true
+        if (item.retries) delete item.retries[url]
         save(bot)
       }
     }

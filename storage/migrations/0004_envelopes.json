@@ -1,0 +1,45 @@
+{
+  "operations": [
+    {
+      "op": "create_table",
+      "table": "envelopes",
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "generation",
+          "type": "integer"
+        },
+        {
+          "name": "pending",
+          "type": "boolean"
+        },
+        {
+          "name": "attempts",
+          "type": "integer"
+        },
+        {
+          "name": "expires",
+          "type": "integer"
+        },
+        {
+          "name": "origin",
+          "type": "string"
+        },
+        {
+          "name": "failed",
+          "type": "boolean",
+          "default": false
+        }
+      ]
+    },
+    {
+      "op": "create_index",
+      "table": "envelopes",
+      "name": "tipgram_envelope_expiry",
+      "field": "expires"
+    }
+  ]
+}

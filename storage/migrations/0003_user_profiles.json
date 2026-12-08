@@ -1,0 +1,66 @@
+{
+  "operations": [
+    {
+      "op": "add_field",
+      "table": "wallets",
+      "field": "manual_only",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "op": "add_field",
+      "table": "wallets",
+      "field": "name",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "op": "add_field",
+      "table": "wallets",
+      "field": "profile_at",
+      "type": "integer",
+      "default": 0
+    },
+    {
+      "op": "add_field",
+      "table": "wallets",
+      "field": "profile_id",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "op": "add_field",
+      "table": "wallets",
+      "field": "lookup_after",
+      "type": "integer",
+      "default": 0
+    },
+    {
+      "op": "add_field",
+      "table": "wallets",
+      "field": "about",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "op": "add_field",
+      "table": "wallets",
+      "field": "picture",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "op": "add_field",
+      "table": "wallets",
+      "field": "npub",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "op": "create_index",
+      "table": "wallets",
+      "name": "tipgram_wallet_lookup",
+      "field": "lookup_after"
+    }
+  ]
+}

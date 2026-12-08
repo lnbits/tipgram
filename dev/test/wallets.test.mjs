@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {parseCommand} from '../src/protocol.mjs'
 import {maintainPayments, runWalletCommand} from '../src/wallets.mjs'
 
-const bot = {pub: 'b'.repeat(64), banned: []}
+const bot = {id: 'b'.repeat(64), pub: 'b'.repeat(64), banned: []}
 const sender = 'a'.repeat(64)
 const source = {id: 'f'.repeat(64), pubkey: sender}
 const origin = 'wss://chat.example'
@@ -157,4 +157,40 @@ test('an unconfirmed debit gets bounded lookups, one review DM and no repeat deb
   assert.equal(reports.length, 1)
   assert.match(reports[0], /check payment h/)
   assert.equal(debits.length, 1)
+})
+
+test('one payment job handles one due record and gives other stages a turn', () => {
+  const {api, rows, debits} = fixture()
+  for (const [id, status] of [
+    ['notice', 'notify'],
+    ['tip', 'checking']
+  ]) {
+    api.host.storageSet({
+      table: 'commands',
+      dataJson: JSON.stringify({
+        id,
+        status,
+        next_check: 0,
+        value_json: JSON.stringify({
+          id,
+          sender,
+          walletId: 'sender-wallet',
+          hash: 'h',
+          amount: 25
+        })
+      })
+    })
+  }
+  let notices = 0
+  const notify = () => {
+    notices++
+    return true
+  }
+  maintainPayments(api.host, bot, 0, notify)
+  assert.equal(notices, 1)
+  assert.equal(JSON.parse(rows.get('commands:tip')).status, 'checking')
+  maintainPayments(api.host, bot, 60, notify)
+  assert.equal(JSON.parse(rows.get('commands:tip')).status, 'notify')
+  assert.equal(notices, 1)
+  assert.equal(debits.length, 0)
 })

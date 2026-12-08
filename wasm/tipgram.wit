@@ -116,11 +116,16 @@ world tipgram {
   import scheduler;
   import utils-lightning;
   export export-bot-key: func(request-json: string) -> string;
+  export get-users: func(request-json: string) -> string;
+  export block-user: func(request-json: string) -> string;
   export get-state: func(request-json: string) -> string;
   export save-settings: func(request-json: string) -> string;
   export set-running: func(request-json: string) -> string;
   export set-group-subscription: func(request-json: string) -> string;
   export invoice-paid: func(request-json: string) -> string;
   export maintain: func(request-json: string) -> string;
+  export retry-messages: func(request-json: string) -> string;
+  export check-payments: func(request-json: string) -> string;
+  export maintain-profiles: func(request-json: string) -> string;
   export relay-event: func(request-json: string) -> string;
 }

@@ -13,6 +13,14 @@ Under **Private groups**, Tipgram shows the name published by each group. **Unsu
 
 Each approved LNbits user has one bot. Its key, relay list, and group tickets survive stopping the bot and restarting LNbits. Back up both the core and Tipgram databases together so the wallet links survive a restore.
 
+## Bot settings and users
+
+Open **Settings** to edit the bot’s name, description, picture URL, relays and public rooms. Save a profile change to publish its signed Nostr metadata to each configured relay. When chat is stopped, the profiles job handles outstanding profile requests. Opening Tipgram pauses the idle job once those requests have finished. A relay acknowledgment clears its pending publication.
+
+Paste a replacement nsec in **Settings** to switch identities. Leaving the field blank keeps the current key. The new npub keeps the same wallets, command history and block list. Private groups must invite the new npub. The bot drops queued chat messages and private-group tickets tied to the previous identity.
+
+The **Users** table includes senders and tip recipients with a wallet, plus people added manually using **Block an npub**. Unblocking a manually added person keeps their directory entry and does not create a wallet. Price and help requests do not register users. Tipgram looks up signed profiles on its configured relays and shows the npub when a name is unavailable. Use the search field for part of a name or npub, and **Blocked only** to show blocked users.
+
 ## Commands
 
 | Command | Result |
@@ -27,7 +35,7 @@ Each approved LNbits user has one bot. Its key, relay list, and group tickets su
 
 In a public room, private group or multi-person DM, prefix a tip with `nostr:<bot npub>` to select which bot should spend. In a one-to-one DM, a bare `/tip` is enough. Select recipients by their Nostr key or Lightning address. A display name alone cannot identify a payee.
 
-The operator owns the LNbits wallets. Each bot links a full Nostr pubkey to a separate wallet. The visible wallet name keeps `npub1`, five characters of the key and its last five characters. The host grants spending on each newly created wallet up to the instance limit. The operator can reduce or revoke that wallet’s background spending grant. Under **Settings → Blocked users**, enter one npub per line to block commands and incoming tips for that identity. An external Lightning address or invoice does not identify a Nostr user. Tipgram also checks its own invoices against the block list.
+The operator owns the LNbits wallets. Each bot links a full Nostr pubkey to a separate wallet. The visible wallet name keeps `npub1`, five characters of the key and its last five characters. The host grants spending on each newly created wallet up to the instance limit. The operator can reduce or revoke that wallet’s background spending grant. Under **Users**, enter an npub or use the Block button on its row to block commands and incoming tips for that identity. An external Lightning address or invoice does not identify a Nostr user. Tipgram also checks its own invoices against the block list.
 
 Run one LNbits worker for the bot. LNbits serializes the bot’s event, settings and scheduled handlers per owner within that process. Tipgram persists each verified command ID and records the outgoing payment hash before calling LNbits. On restart it checks that payment in the sender’s wallet. If wallet creation is interrupted between LNbits creating it and Tipgram saving its ID, Tipgram leaves the binding pending for operator reconciliation and never selects a wallet by its shortened name.
 
@@ -36,7 +44,7 @@ Run one LNbits worker for the bot. LNbits serializes the bot’s event, settings
 - **DMs.** Tipgram advertises its own inbox with a signed kind 10050 event and uses NIP-17 gift wrapping. For compatibility with clients that have no published inbox, Tipgram sends replies back to each configured relay that actually delivered the command. This differs from the NIP-17 inbox-only publishing rule. In a multi-person DM, each recipient gets a separate encrypted wrap.
 - **NIP-171 private groups.** The bot accepts an encrypted ticket signed by the group, listens for messages addressed to the current epoch key, verifies the sender’s ticket proof and attaches its own proof to its reply. Conflicting tickets pause replies for that epoch. A valid higher epoch restores them. Tipgram opens one additional read connection and authenticates it with the current epoch key. It checks the configured relays for each joined group in turn and uses the bot’s personal connection on the delivering relay to publish replies.
 - **Anagram public rooms.** The bot reads signed kind 9 messages for the configured room addresses and replies on the originating relay with the same room address and a reference to the original post.
-- **Timing and limits.** The bot processes incoming commands as they arrive. A per-user minute job recovers interrupted work, reconnects relays and retries unacknowledged replies for up to 15 minutes. The bot caches each finished reply for 15 minutes, keyed by the original command ID (the inner message ID for DMs). A copy arriving on a second relay gets the same signed reply. An acknowledgment stops retries on that relay only. The bot reuses its named connections to the configured relays.
+- **Timing and limits.** The bot processes incoming commands as they arrive. Three independent jobs run every minute per bot: relay recovery, one message retry, and one payment check or notification. A fourth job refreshes profiles and clears expired receipts every five minutes. Each job has its own WASM fuel budget. Opening Tipgram after upgrading registers the new jobs for an existing bot. An interrupted envelope gets one retry; a second failure leaves a short-lived failure receipt and other commands continue. The bot caches each finished reply for 15 minutes, keyed by the original command ID (the inner message ID for DMs). A copy arriving on a second relay gets the same signed reply. An acknowledgment stops retries on that relay only. The bot reuses its named connections to the configured relays.
 
 ## Development
 

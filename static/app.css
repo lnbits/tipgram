@@ -138,3 +138,74 @@ li small {
 #notice[data-error='true'] {
   color: #ffbbab;
 }
+dialog {
+  width: min(36rem, calc(100% - 2rem));
+  max-height: 85vh;
+  overflow: auto;
+  border: 1px solid #556269;
+  border-radius: 0.75rem;
+  padding: 1.5rem;
+  background: #1b2328;
+  color: inherit;
+}
+dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+.secondary {
+  background: #33434a;
+  color: #eef5f3;
+}
+.user-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+.user-filters > label:first-child {
+  flex: 1;
+  min-width: 12rem;
+}
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+}
+.checkbox input {
+  width: auto;
+  margin: 0;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  table-layout: fixed;
+  margin: 0.5rem 0;
+}
+th,
+td {
+  padding: 0.6rem 0.4rem;
+  text-align: left;
+  border-bottom: 1px solid #364248;
+  overflow-wrap: anywhere;
+}
+th:nth-child(2) {
+  width: 50%;
+}
+td:nth-child(2) {
+  font:
+    0.85rem 'IBM Plex Mono',
+    ui-monospace,
+    monospace;
+}
+#block-npub {
+  flex: 1;
+  min-width: 10rem;
+  margin: 0;
+}
+#settings-notice {
+  color: #ffd39e;
+  margin: 0.75rem 0;
+}
+[hidden] {
+  display: none !important;
+}

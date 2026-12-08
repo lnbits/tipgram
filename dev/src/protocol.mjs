@@ -51,12 +51,21 @@ export function eventShape(event) {
 
 // Decode a checksummed npub or nprofile. Relay hints are never destinations.
 export function nostrPubkey(token) {
+  return decodeKey(token, ['npub', 'nprofile'])
+}
+
+export function nostrSecret(token) {
+  const value = decodeKey(token, ['nsec'])
+  return value && !/^0+$/.test(value) && value < curveOrder ? value : null
+}
+
+function decodeKey(token, prefixes) {
+  if (typeof token !== 'string') return null
   if (token !== token.toLowerCase() && token !== token.toUpperCase())
     return null
   const encoded = token.toLowerCase()
   const prefix = encoded.split('1')[0]
-  if (!['npub', 'nprofile'].includes(prefix) || encoded.length > 1024)
-    return null
+  if (!prefixes.includes(prefix) || encoded.length > 1024) return null
   const alphabet = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
   const generators = [
     0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3
@@ -88,7 +97,7 @@ export function nostrPubkey(token) {
   if (check !== 1 || bits >= 5 || (buffer & ((1 << bits) - 1)) !== 0)
     return null
   const hex = bytes => bytes.map(b => b.toString(16).padStart(2, '0')).join('')
-  if (prefix === 'npub') return bytes.length === 32 ? hex(bytes) : null
+  if (prefix !== 'nprofile') return bytes.length === 32 ? hex(bytes) : null
   let key = null
   for (let i = 0; i < bytes.length;) {
     const type = bytes[i++],

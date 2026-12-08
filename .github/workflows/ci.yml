@@ -1,0 +1,247 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  check:
+    name: JavaScript checks and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - run: make check
+
+  package:
+    name: Build, package, and test with core
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LNBITS_CORE_PATH: ${{ github.workspace }}/.ci/lnbits
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Check release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          config = json.loads(Path('config.json').read_text())
+          tag = os.environ['RELEASE_TAG']
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag) or tag != 'v' + config['version']:
+              raise ValueError('Expected a stable tag matching config.json')
+          PY
+
+      - name: Build and package WASM
+        run: |
+          make build
+          make package
+
+      - name: Checkout compatible LNbits core
+        uses: actions/checkout@v7
+        with:
+          repository: lnbits/lnbits
+          # Includes the wallet.create_wallet and Nostr host methods used by Tipgram.
+          ref: 0839d4c2327a06edb6094714949f8a2d96615f6d
+          path: .ci/lnbits
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: '3.12'
+          working-directory: .ci/lnbits
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked core and test dependencies
+        working-directory: .ci/lnbits
+        run: uv sync --locked
+
+      - name: Test the packaged component with LNbits
+        env:
+          TIPGRAM_PACKAGE_ROOT: ${{ runner.temp }}/tipgram-package/tipgram
+          PYTHONPATH: ${{ env.LNBITS_CORE_PATH }}
+        run: |
+          unzip -q dist/tipgram.zip -d "$RUNNER_TEMP/tipgram-package"
+          make check-host PYTHON="$LNBITS_CORE_PATH/.venv/bin/python"
+
+      - name: Checksum package
+        working-directory: dist
+        run: sha256sum tipgram.zip > SHA256SUMS
+
+      - name: Upload tested package
+        uses: actions/upload-artifact@v7
+        with:
+          name: tipgram-package
+          path: |
+            dist/tipgram.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish tagged release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.repository == 'lnbits/tipgram'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: tipgram-package
+          path: dist
+
+      - name: Publish tested ZIP and checksum
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$RELEASE_TAG" --generate-notes \
+            tipgram.zip SHA256SUMS
+
+  registry:
+    name: Open WASM registry PR
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.repository == 'lnbits/tipgram'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      REGISTRY_BRANCH: update-tipgram-${{ github.ref_name }}
+    steps:
+      - name: Check registry token
+        env:
+          EXT_GITHUB: ${{ secrets.EXT_GITHUB }}
+        run: |
+          if [ -z "$EXT_GITHUB" ]; then
+            echo '::error::EXT_GITHUB must allow branch pushes and pull requests in lnbits/lnbits-extensions-wasm.'
+            exit 1
+          fi
+
+      - name: Checkout WASM registry
+        uses: actions/checkout@v7
+        with:
+          repository: lnbits/lnbits-extensions-wasm
+          ref: main
+          token: ${{ secrets.EXT_GITHUB }}
+          fetch-depth: 0
+
+      - name: Download published release files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'tipgram.zip' \
+            --pattern SHA256SUMS \
+            --dir "$RUNNER_TEMP/tipgram-published-release"
+
+      - name: Prepare registry branch
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git ls-remote --exit-code --heads origin "$REGISTRY_BRANCH" > /dev/null; then
+            git fetch origin "$REGISTRY_BRANCH"
+            git checkout -b "$REGISTRY_BRANCH" FETCH_HEAD
+            git merge --no-edit origin/main
+          else
+            git checkout -b "$REGISTRY_BRANCH"
+          fi
+
+      - name: Validate published ZIP and update registry entry
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          import update_version
+
+          tag = os.environ['RELEASE_TAG']
+          if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+              raise ValueError('Expected a stable vX.Y.Z release tag')
+          version = tag[1:]
+          release_dir = Path(os.environ['RUNNER_TEMP']) / 'tipgram-published-release'
+          archive = release_dir / 'tipgram.zip'
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          checksums = (release_dir / 'SHA256SUMS').read_text().splitlines()
+          if checksums != [f'{digest}  {archive.name}']:
+              raise ValueError('Published ZIP does not match SHA256SUMS')
+          with ZipFile(archive) as package:
+              root, config_name = update_version.validate_wasm_archive_layout(package)
+              config = json.loads(package.read(config_name))
+              update_version.validate_wasm_config('tipgram', tag, version, package, root, config)
+
+          manifest = json.loads(Path('extensions.json').read_text())
+          for entry in manifest.get('extensions', []):
+              if entry['id'] == 'tipgram' and tuple(map(int, entry['version'].split('.'))) > tuple(map(int, version.split('.'))):
+                  raise ValueError('Registry already contains a newer Tipgram release')
+          # Tipgram uses /tipgram/static/... for its tile; the registry needs a repo path.
+          if config.get('tile', '').startswith('/tipgram/'):
+              config['tile'] = config['tile'][len('/tipgram/'):]
+          repo = 'https://github.com/lnbits/tipgram'
+          update_version.update_manifest(
+              'tipgram', tag, version, repo,
+              f'{repo}/releases/download/{tag}/{archive.name}', digest, config,
+          )
+          PY
+
+      - name: Open or reuse registry PR
+        env:
+          GH_TOKEN: ${{ secrets.EXT_GITHUB }}
+        run: |
+          git add extensions.json
+          if ! git diff --cached --quiet; then
+            git commit -m "[UPDATE] tipgram to $RELEASE_TAG"
+            git push origin "$REGISTRY_BRANCH"
+          fi
+          if git diff --quiet origin/main HEAD -- extensions.json; then
+            echo 'Registry already contains this release.'
+            exit 0
+          fi
+          existing=$(gh pr list --repo lnbits/lnbits-extensions-wasm \
+            --head "$REGISTRY_BRANCH" --state open --json number --jq 'length')
+          if [ "$existing" = '0' ]; then
+            gh pr create --repo lnbits/lnbits-extensions-wasm \
+              --title "[UPDATE] tipgram to $RELEASE_TAG" \
+              --body "Automated Tipgram registry update using the verified runtime ZIP and SHA-256 checksum published at https://github.com/lnbits/tipgram/releases/tag/$RELEASE_TAG." \
+              --head "$REGISTRY_BRANCH" --base main
+          fi

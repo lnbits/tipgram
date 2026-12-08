@@ -6,16 +6,16 @@ Tip and receive Lightning payments in a Nostr conversation. `/price` uses USD. `
 
 1. Install the admin-only WASM extension on an LNbits build with the Nostr host utilities, outbound WebSockets and the WASM wallet creation host method (branch `wasm-create-wallets`). The administrator approves the extension permissions and grants access to each operator.
 2. Open **Tipgram** to generate your bot identity. LNbits stores its private key in your owner-scoped extension database. The UI shows the public `npub`. Under **Bot identity**, its owner can select **Copy bot nsec** to back up the private key. Back up the LNbits database to preserve bot identities and private-group tickets.
-3. Open **Settings → Relays** and enter one to three public `wss://` relay URLs, one per line. Include a relay shared with each group you want the bot to hear. For a public room, also enter its `34550:<owner hex>:<room identifier>` address. Save and select **Start bot**.
+3. Expand **Relays** to see connection status and add or remove relay URLs. New bots have `wss://relay.nostr.com` configured. You can use up to three relays. Include one shared with each group you want the bot to hear. Configure public room addresses under **Settings**, then select **Start bot**. Removing the last relay stops the bot.
 4. Send a command by DM, invite the bot’s public key to an Anagram private group, or post in a configured public room. Send `/help` for the available commands. If several bots are present, use `nostr:<bot npub> /price EUR` to address one. Anagram profile mentions (`nostr:nprofile…`) work too.
 
-Under **Private groups**, Tipgram shows the name published by each group. **Unsubscribe** stops reading and replying in that group. **Subscribe again** resumes it.
+Expand **Private groups** to see each group by name. **Unsubscribe** stops the bot from reading and replying in that group. **Subscribe** resumes it.
 
 Each approved LNbits user has one bot. Its key, relay list, and group tickets survive stopping the bot and restarting LNbits. Back up both the core and Tipgram databases together so the wallet links survive a restore.
 
 ## Bot settings and users
 
-Open **Settings** to edit the bot’s name, description, picture URL, relays and public rooms. Save a profile change to publish its signed Nostr metadata to each configured relay. When chat is stopped, the profiles job handles outstanding profile requests. Opening Tipgram pauses the idle job once those requests have finished. A relay acknowledgment clears its pending publication.
+Open **Settings** to edit the bot’s name, description, picture URL and public rooms. Save a profile change to publish its signed Nostr metadata to each configured relay. When chat is stopped, the profiles job handles outstanding profile requests. Opening Tipgram pauses the idle job once those requests have finished. A relay acknowledgment clears its pending publication.
 
 Paste a replacement nsec in **Settings** to switch identities. Leaving the field blank keeps the current key. The new npub keeps the same wallets, command history and block list. Private groups must invite the new npub. The bot drops queued chat messages and private-group tickets tied to the previous identity.
 
@@ -47,7 +47,7 @@ Run one LNbits worker for the bot. LNbits serializes the bot’s event, settings
 ## Delivery
 
 - **DMs.** Tipgram advertises its own inbox with a signed kind 10050 event and uses NIP-17 gift wrapping. For compatibility with clients that have no published inbox, Tipgram sends replies back to each configured relay that actually delivered the command. This differs from the NIP-17 inbox-only publishing rule. In a multi-person DM, each recipient gets a separate encrypted wrap.
-- **NIP-171 private groups.** The bot accepts an encrypted ticket signed by the group, listens for messages addressed to the current epoch key, verifies the sender’s ticket proof and attaches its own proof to its reply. Conflicting tickets pause replies for that epoch. A valid higher epoch restores them. Tipgram opens one additional read connection and authenticates it with the current epoch key. It checks the configured relays for each joined group in turn and uses the bot’s personal connection on the delivering relay to publish replies.
+- **NIP-171 private groups.** The bot accepts an encrypted ticket signed by the group, listens for messages addressed to the current epoch key, verifies the sender’s ticket proof and attaches its own proof to its reply. Conflicting tickets pause replies for that epoch. A valid higher epoch restores them. Tipgram uses one WebSocket per configured relay for DMs, public rooms and all subscribed groups. When a relay requests NIP-42 authentication, Tipgram signs its challenge with the bot key and each active group epoch key. Group subscriptions stay live and replies go back to the relays that delivered the command.
 - **Anagram public rooms.** The bot reads signed kind 9 messages for the configured room addresses and replies on the originating relay with the same room address and a reference to the original post.
 - **Timing and limits.** The bot processes incoming commands as they arrive. Three independent jobs run every minute per bot: relay recovery, one message retry, and one payment check or notification. A fourth job refreshes profiles and clears expired receipts every five minutes. Each job has its own WASM fuel budget. Opening Tipgram after upgrading registers the new jobs for an existing bot. An interrupted envelope gets one retry; a second failure leaves a short-lived failure receipt and other commands continue. The bot caches each finished reply for 15 minutes, keyed by the original command ID (the inner message ID for DMs). A copy arriving on a second relay gets the same signed reply. An acknowledgment stops retries on that relay only. The bot reuses its named connections to the configured relays.
 
@@ -57,7 +57,7 @@ The runtime package includes the compiled component at `wasm/module.wasm`. To re
 
 Run `make check-host PYTHON=/path/to/lnbits/.venv/bin/python` with the Nostr-enabled LNbits checkout importable in that environment. The test runs the built component against LNbits’ native Nostr functions, Wasmtime limits and temporary SQLite storage. Simulated relays and a fixed exchange rate keep the test offline.
 
-Run `make package` to create `dist/tipgram.zip` for installation. Git source archives also exclude the development tools and host test.
+Run `make package` to create `dist/tipgram.zip` for installation. Git source archives also exclude the development tools and host test. CI builds the component, runs the host tests against the installable ZIP, and uploads the ZIP and its checksum. A stable `vX.Y.Z` tag matching `config.json` publishes that package and opens a WASM registry PR using the repository’s `EXT_GITHUB` secret.
 
 See the [NIP-17 private messaging specification](https://github.com/nostr-protocol/nips/blob/master/17.md) for inbox discovery and gift wrapping.
 

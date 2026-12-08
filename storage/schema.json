@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "tables": {
     "bots": {
       "fields": [
@@ -10,6 +10,16 @@
         {
           "name": "value_json",
           "type": "string"
+        },
+        {
+          "name": "groups_json",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "sockets_json",
+          "type": "string",
+          "default": ""
         }
       ]
     },

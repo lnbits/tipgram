@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import pytest
 
 from recipient_relay import RecipientRelay
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("TIPGRAM_PACKAGE_ROOT", Path(__file__).resolve().parents[2]))
 RELAY = "wss://chat.example"
 SECOND = "wss://second.example"
 THIRD = "wss://third.example"
@@ -314,46 +315,38 @@ async def test_price_conversations(relay):
             "subscribed": True,
         }
     ]
-    reader = "private-groups"
-    assert set(relay.sockets) == {RELAY, reader}
-    personal_filters = [
-        f[2:] for dest, f in relay.frames if dest == RELAY and f[:2] == ["REQ", "chat"]
-    ][-1]
-    assert [f["#p"] for f in personal_filters if "#p" in f] == [[key]]
-    await relay.frame(
-        ["CLOSED", "group", "auth-required: authenticate as recipient"], reader
+    assert set(relay.sockets) == {RELAY}
+    sub = pub(epoch)
+    auth = next(
+        f[1] for dest, f in reversed(relay.frames) if dest == RELAY and f[0] == "AUTH"
     )
-    await relay.frame(["AUTH", "group challenge"], reader)
-    name, frame = relay.frames[-1]
-    auth = frame[1]
-    assert name == reader and frame[0] == "AUTH" and auth["kind"] == 22242
-    assert (
-        auth["pubkey"] == pub(epoch) and sdk.Event.from_json(json.dumps(auth)).verify()
-    )
-    assert ["relay", RELAY] in auth["tags"] and [
-        "challenge",
-        "group challenge",
-    ] in auth["tags"]
-    await relay.frame(["OK", auth["id"], True, ""], reader)
-    assert relay.frames[-1][1][:2] == ["REQ", "group-auth"]
-    assert relay.frames[-1][1][2]["#p"] == [pub(epoch)]
-    assert len(relay.frames[-1][1]) == 3
-    await relay.frame(["EOSE", "group-auth"], reader)
-    assert relay.frames[-1][1] == [
-        "REQ",
-        "group-auth-profile",
-        {"kinds": [0], "authors": [pub(group)], "limit": 1},
+    assert auth["pubkey"] == sub and sdk.Event.from_json(json.dumps(auth)).verify()
+    assert ["relay", RELAY] in auth["tags"] and ["challenge", "challenge"] in auth[
+        "tags"
     ]
+    await relay.frame(["CLOSED", sub, "auth-required: authenticate as recipient"])
+    await relay.frame(["OK", auth["id"], True, ""])
+    assert relay.frames[-1][1][:2] == ["REQ", sub]
+    assert relay.frames[-1][1][2]["#p"] == [sub]
+    assert any(
+        frame
+        == [
+            "REQ",
+            "group-profiles",
+            {"kinds": [0], "authors": [pub(group)], "limit": 1},
+        ]
+        for _, frame in relay.frames
+    )
     metadata = signed(
         group, 0, [], json.dumps({"display_name": "Our group", "name": "Fallback"}), ts
     )
-    await relay.frame(["EVENT", "group-auth-profile", metadata], reader)
+    await relay.frame(["EVENT", "group-profiles", metadata])
     for incorrect in (
         signed(alice, 0, [], '{"name":"Impostor"}', ts + 1),
         {**metadata, "content": '{"name":"Wrong signature"}', "created_at": ts + 1},
         signed(group, 0, [], '{"name":"Older"}', ts - 1),
     ):
-        await relay.frame(["EVENT", "group-auth-profile", incorrect], reader)
+        await relay.frame(["EVENT", "group-profiles", incorrect])
     assert (await relay.call("get-state"))["groups"][0]["name"] == "Our group"
     proof = member_tags(group, epoch, alice, ts)
     forged = await gift(
@@ -363,17 +356,17 @@ async def test_price_conversations(relay):
         "/price",
         ts,
     )
-    await relay.frame(["EVENT", "group-auth", forged], reader)
+    await relay.frame(["EVENT", sub, forged])
     await relay.call("maintain")
     assert not relay.published(1059)
     profile = sdk.Nip19Profile(target, [sdk.RelayUrl.parse(RELAY)]).to_bech32()
     price = f"nostr:{profile} /price EUR"
     command = await gift(alice, epoch.public_key(), proof, price, ts)
-    await relay.frame(["EVENT", "chat", command])  # Wrong identity's connection.
+    await relay.frame(
+        ["EVENT", "chat", command]
+    )  # Wrong subscription on the same connection.
     assert not relay.published(1059)
-    await relay.frame(["EVENT", "group-auth", command], reader)
-    # The group connection reads gift wraps. Only the bot connection publishes.
-    assert not relay.published(1059, reader)
+    await relay.frame(["EVENT", sub, command])
     await relay.call("maintain")
     group_reply = relay.published(1059)[-1]
     opened = await sdk.UnwrappedGift.from_gift_wrap(
@@ -388,7 +381,7 @@ async def test_price_conversations(relay):
     await relay.frame(["OK", group_reply["id"], True, ""])
     count = len(relay.published(1059))
     again = await gift(alice, epoch.public_key(), proof, price, ts)
-    await relay.frame(["EVENT", "group-auth", again], reader)
+    await relay.frame(["EVENT", sub, again])
     await relay.call("maintain")
     assert len(relay.published(1059)) == count
 
@@ -397,14 +390,14 @@ async def test_price_conversations(relay):
     await relay.frame(["EVENT", "chat", conflict])
     await relay.call("maintain")
     assert (await relay.call("get-state"))["groups"][0]["conflict"]
-    assert reader not in relay.sockets
+    assert (RELAY, ["CLOSE", sub]) in relay.frames
+    assert set(relay.sockets) == {RELAY}
     paused = await relay.call(
         "set-group-subscription", {"pubkey": pub(group), "subscribed": False}
     )
     assert paused["groups"][0]["subscribed"] is False
     rotated, _ = invitation(group, target, 1, new_epoch.secret_key().to_hex(), ts)
     await relay.frame(["EVENT", "chat", rotated])
-    await relay.call("maintain")
     stored = (await relay.call("get-state"))["groups"][0]
     assert stored == {
         "pubkey": pub(group),
@@ -413,36 +406,87 @@ async def test_price_conversations(relay):
         "subscribed": False,
         "name": "Our group",
     }
-    assert reader not in relay.sockets
+    new_sub = pub(new_epoch)
+    assert not any(f[:2] == ["REQ", new_sub] for _, f in relay.frames)
     await relay.call(
         "set-group-subscription", {"pubkey": pub(group), "subscribed": True}
     )
-    await relay.call("maintain")
-    await relay.frame(["AUTH", "rotated"], reader)
-    assert relay.frames[-1][1][1]["pubkey"] == pub(new_epoch)
+    assert any(f[:2] == ["REQ", new_sub] for _, f in relay.frames)
+    assert relay.frames[-1][1][1]["pubkey"] == new_sub
     assert relay.frames[-1][1][1]["kind"] == 22242
 
-    # Simulate a host restart. Stored connection IDs become invalid.
-    relay.sockets.clear()
+    # Restart drops all of the old socket's authorizations, then uses a new challenge.
+    old_socket = relay.sockets.pop(RELAY)
     await relay.call("maintain")
-    assert set(relay.sockets) == {RELAY, reader}
-    assert relay.frames[-1][1][2]["#p"] == [pub(new_epoch)]
-    rejected = relay.sockets[reader]
-    await relay.frame(["AUTH", "denied"], reader)
-    await relay.frame(["OK", relay.frames[-1][1][1]["id"], False, "restricted"], reader)
+    assert set(relay.sockets) == {RELAY} and relay.sockets[RELAY] != old_socket
+    await relay.frame(["AUTH", "fresh"])
+    auth = relay.frames[-1][1][1]
+    assert auth["pubkey"] == key
+    await relay.frame(["OK", auth["id"], True, ""])
+    auth = relay.frames[-1][1][1]
+    assert auth["pubkey"] == new_sub
+    await relay.frame(["OK", auth["id"], False, "restricted"])
+    healthy_socket = relay.sockets[RELAY]
+    relay.now += 61
     await relay.call("maintain")
-    assert relay.sockets[reader] != rejected
-    assert relay.frames[-1][1][2]["#p"] == [pub(new_epoch)]
-    assert (await relay.call("get-state"))["npub"] == bot["npub"]
+    assert relay.sockets == {RELAY: healthy_socket}
+    assert relay.frames[-1][1][1]["pubkey"] == new_sub
     paused = await relay.call(
         "set-group-subscription", {"pubkey": pub(group), "subscribed": False}
     )
-    assert reader not in relay.sockets and RELAY in relay.sockets
+    assert (RELAY, ["CLOSE", new_sub]) in relay.frames
     assert paused["groups"][0]["name"] == "Our group"
-    await relay.call("maintain")
-    assert reader not in relay.sockets
     await relay.call("set-running", {"running": False})
     assert not relay.sockets and not any(relay.jobs.values())
+
+
+@pytest.mark.anyio
+async def test_relay_edits_and_stop_on_last_removal(relay):
+    default = "wss://relay.nostr.com"
+    state = await relay.call("get-state")
+    assert state["relays"] == [default] and not state["running"]
+    assert state["connected"] == [] and not relay.sockets
+    target = sdk.PublicKey.parse(state["npub"])
+    group, epoch = sdk.Keys.generate(), sdk.Keys.generate()
+    room = "34550:" + pub(group) + ":room"
+
+    async def edit(url, enabled, expect_error=False):
+        return await relay.call(
+            "save-settings", {"relay": {"url": url, "enabled": enabled}},
+            expect_error=expect_error,
+        )
+
+    await relay.call("set-running", {"running": True})
+    assert relay.published(10050, default)[-1]["tags"] == [["relay", default]]
+    await edit(RELAY, True)
+    await edit(SECOND, True)
+    await edit(THIRD, True, expect_error=True)
+    await edit(RELAY.upper() + "/", True, expect_error=True)
+    await edit("https://invalid.example", True, expect_error=True)
+    state = await relay.call("save-settings", {"rooms": [room]})
+    assert state["relays"] == [default, RELAY, SECOND]
+    await edit(SECOND, False)
+    state = await edit(default, False)
+    assert state["running"] and state["rooms"] == [room]
+    assert state["relays"] == [RELAY] and default not in relay.sockets
+    await relay.call("maintain")
+    invite, _ = invitation(group, target, 0, epoch.secret_key().to_hex(), relay.now)
+    await relay.frame(["EVENT", "chat", invite])
+    await relay.call("maintain")
+    state = await relay.call("get-state")
+    assert state["connected"] == [RELAY] and set(relay.sockets) == {RELAY}
+    assert len(state["groups"]) == 1
+
+    stopped = await edit(RELAY, False)
+    assert not stopped["running"] and stopped["groups"] == state["groups"]
+    assert stopped["relays"] == stopped["connected"] == []
+    assert not relay.sockets and not any(relay.jobs.values())
+    await relay.call("maintain")
+    await relay.call("set-running", {"running": True}, expect_error=True)
+    assert (await relay.call("get-state"))["relays"] == []
+    assert not relay.sockets
+    added = await edit(SECOND, True)
+    assert added["relays"] == [SECOND] and not added["running"]
 
 
 @pytest.mark.anyio
@@ -525,32 +569,99 @@ async def test_cached_replies_follow_command_relays(relay):
 
 
 @pytest.mark.anyio
-async def test_private_groups_share_one_extra_connection(relay):
+async def test_groups_and_dms_share_one_connection_per_relay(relay):
     target = sdk.PublicKey.parse((await relay.call("get-state"))["npub"])
     await relay.call("save-settings", {"relays": [RELAY, SECOND], "rooms": []})
     await relay.call("set-running", {"running": True})
-    epochs = [sdk.Keys.generate(), sdk.Keys.generate()]
-    for keys in epochs:
-        ticket, _ = invitation(
-            sdk.Keys.generate(), target, 0, keys.secret_key().to_hex(), relay.now
-        )
-        await relay.frame(["EVENT", "chat", ticket])
     await relay.call("maintain")
-    reader = "private-groups"
-    visited = []
-    for _ in range(4):
-        assert set(relay.sockets) == {RELAY, SECOND, reader}
-        await relay.frame(["AUTH", "read group"], reader)
-        auth = relay.frames[-1][1][1]
-        url = next(t[1] for t in auth["tags"] if t[0] == "relay")
-        visited.append((auth["pubkey"], url))
-        await relay.frame(["OK", auth["id"], True, ""], reader)
-        await relay.frame(["EOSE", "group"], reader)
-        assert relay.frames[-1][1][:2] == ["REQ", "group-auth"]
-        await relay.frame(["EOSE", "group-auth"], reader)
-        assert relay.frames[-1][1][:2] == ["REQ", "group-auth-profile"]
-        await relay.frame(["EOSE", "group-auth-profile"], reader)
-    assert set(visited) == {(pub(k), url) for k in epochs for url in (RELAY, SECOND)}
+    sockets = relay.sockets.copy()
+    assert set(sockets) == {RELAY, SECOND}
+    epochs = [sdk.Keys.generate(), sdk.Keys.generate()]
+    groups = [sdk.Keys.generate(), sdk.Keys.generate()]
+    for group, epoch in zip(groups, epochs):
+        ticket, _ = invitation(group, target, 0, epoch.secret_key().to_hex(), relay.now)
+        await relay.frame(["EVENT", "chat", ticket])
+
+    for index, url in enumerate(sockets):
+        challenge = f"relay challenge {index}"
+        await relay.frame(["AUTH", challenge], url)
+        for key in [target.to_hex(), *map(pub, epochs)]:
+            dest, (verb, auth) = relay.frames[-1]
+            assert dest == url and verb == "AUTH" and auth["pubkey"] == key
+            assert ["relay", url] in auth["tags"] and ["challenge", challenge] in auth[
+                "tags"
+            ]
+            assert sdk.Event.from_json(json.dumps(auth)).verify()
+            await relay.frame(["OK", auth["id"], True, ""], url)
+
+    # Deliver on both relays and both groups without a scheduler tick.
+    alice = sdk.Keys.generate()
+    for url, group, epoch in zip(sockets, groups, epochs):
+        command = await gift(
+            alice,
+            epoch.public_key(),
+            member_tags(group, epoch, alice, relay.now),
+            "/price EUR",
+            relay.now,
+        )
+        await relay.frame(["EVENT", pub(epoch), command], url)
+        (reply,) = relay.published(1059, url)
+        assert (await unwrap(epoch, reply)).sender() == target
+        dm = await gift(alice, target, [["p", target.to_hex()]], "/price", relay.now)
+        await relay.frame(["EVENT", "chat", dm], url)
+        assert (await unwrap(alice, relay.published(1059, url)[-1])).sender() == target
+    assert relay.sockets == sockets
+
+
+@pytest.mark.anyio
+async def test_shared_connections_at_group_limit(relay, tmp_path):
+    import sqlite3
+
+    target = sdk.PublicKey.parse((await relay.call("get-state"))["npub"])
+    urls = (RELAY, SECOND, THIRD)
+    await relay.call("save-settings", {"relays": list(urls), "rooms": []})
+    groups = {}
+    for _ in range(32):
+        group, epoch = sdk.Keys.generate(), sdk.Keys.generate()
+        secret = epoch.secret_key().to_hex()
+        event, proof = invitation(group, target, 0, secret, relay.now)
+        groups[pub(group)] = {
+            "key": pub(epoch),
+            "secret": secret,
+            "proof": proof,
+            "epoch": "0",
+            "at": relay.now,
+            "id": event["id"],
+        }
+    with sqlite3.connect(tmp_path / "ext_tipgram.sqlite3") as db:
+        db.execute(
+            "UPDATE bots SET groups_json=?", (json.dumps(groups, separators=(",", ":")),)
+        )
+    await relay.call("set-running", {"running": True})
+    await relay.call("maintain")
+    await relay.call("maintain")
+    assert set(relay.sockets) == set(urls)
+    expected = {target.to_hex(), *(group["key"] for group in groups.values())}
+    for url in urls:
+        await relay.frame(["AUTH", "capacity-test"], url)
+        authenticated = set()
+        for _ in expected:
+            dest, (verb, event) = relay.frames[-1]
+            assert dest == url and verb == "AUTH"
+            authenticated.add(event["pubkey"])
+            await relay.frame(["OK", event["id"], True, ""], url)
+        assert authenticated == expected
+
+    peer = sdk.Keys.generate()
+    command = await gift(
+        peer, epoch.public_key(), member_tags(group, epoch, peer, relay.now),
+        "/price", relay.now,
+    )
+    await relay.frame(["EVENT", pub(epoch), command], THIRD)
+    assert (await unwrap(epoch, relay.published(1059, THIRD)[-1])).sender() == target
+    dm = await gift(peer, target, [["p", target.to_hex()]], "/price", relay.now)
+    await relay.frame(["EVENT", "chat", dm], THIRD)
+    assert (await unwrap(peer, relay.published(1059, THIRD)[-1])).sender() == target
 
 
 @pytest.mark.anyio
@@ -574,8 +685,12 @@ async def test_group_price_delivery_through_relay(relay, require_auth):
     await relay.call("set-running", {"running": True})
     await server.flush(relay)
     assert len((await relay.call("get-state"))["groups"]) == 1
-    await relay.call("maintain")
-    await server.flush(relay)
+    assert set(relay.sockets) == {RELAY}
+    if require_auth:
+        assert server.authenticated[relay.sockets[RELAY]] == {
+            target.to_hex(),
+            pub(epoch),
+        }
     assert (await relay.call("get-state"))["groups"][0]["name"] == "Price club"
     assert len(relay.published(1059)) == 1, "No reply to the stored group command"
 
@@ -584,9 +699,9 @@ async def test_group_price_delivery_through_relay(relay, require_auth):
     await server.flush(relay)
     assert len(relay.published(1059)) == 2, "No reply on the live group subscription"
 
-    # One command arrives while the reader is offline. Reconnecting must also
+    # One command arrives while the shared socket is offline. Reconnecting must also
     # tolerate replay of the two already-answered commands and the bot's replies.
-    old = relay.sockets.pop("private-groups")
+    old = relay.sockets.pop(RELAY)
     server.disconnect(old)
     await relay.call("relay-event", {"connectionId": old, "type": "closed"})
     relay.now += 1
@@ -612,6 +727,15 @@ async def test_group_price_delivery_through_relay(relay, require_auth):
         ]
         actual[reply_to] = rumor["content"]
     assert actual == expected
+
+    # Group AUTH must leave the personal inbox live on the same connection.
+    server.publish(
+        await gift(alice, target, [["p", target.to_hex()]], "/price", relay.now)
+    )
+    await server.flush(relay)
+    dm = await unwrap(alice, relay.published(1059)[-1])
+    assert dm.sender() == target and dm.rumor().content().endswith(" USD")
+    assert set(relay.sockets) == {RELAY}
 
 
 @pytest.mark.anyio
@@ -1071,6 +1195,14 @@ async def test_upgrade_recovers_existing_schedule_and_legacy_inbox(relay, tmp_pa
         ).fetchone()
         bot = json.loads(raw)
         bot.pop("splitJobs", None)
+        bot.pop("sharedRelaySockets")
+        group, epoch = sdk.Keys.generate(), sdk.Keys.generate()
+        bot["groups"] = {
+            pub(group): {"key": pub(epoch), "epoch": "0", "subscribed": False}
+        }
+        bot["sockets"] = {RELAY: {"id": "stale-personal"}}
+        bot["groupReader"] = {"id": "stale-reader", "url": RELAY}
+        bot["groupClosing"] = "stale-closing"
         bot.update(
             running=True,
             decrypting=True,
@@ -1084,14 +1216,20 @@ async def test_upgrade_recovers_existing_schedule_and_legacy_inbox(relay, tmp_pa
                 }
             ],
         )
-        db.execute("UPDATE bots SET value_json=?", (json.dumps(bot),))
+        db.execute(
+            "UPDATE bots SET value_json=?, groups_json='', sockets_json=''",
+            (json.dumps(bot),),
+        )
         db.execute(
             "INSERT INTO messages (id,value_json,__lnbits_owner_id__) VALUES (?,?,?)",
             (bot["id"] + ":inbox:0", json.dumps(event), owner),
         )
     old_job = "tipgram-" + bot["id"]
     relay.jobs = {old_job: True}
-    await relay.call("get-state")
+    upgraded = await relay.call("get-state")
+    assert upgraded["npub"] == target.to_bech32() and upgraded["connected"] == []
+    assert [g["pubkey"] for g in upgraded["groups"]] == [pub(group)]
+    assert upgraded["groups"][0]["subscribed"] is False
     assert relay.jobs == {
         old_job + suffix: True
         for suffix in ("", "-retry-messages", "-check-payments", "-maintain-profiles")

@@ -8,6 +8,7 @@ build:
 check:
 	node --check dev/src/index.mjs
 	node --check static/app.js
+	node --check static/view.js
 	node --check static/bridge.js
 	node --test dev/test/*.test.mjs
 

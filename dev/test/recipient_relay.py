@@ -33,7 +33,7 @@ class RecipientRelay:
             self.subscriptions.pop((connection, args[0]), None)
         elif verb == "AUTH":
             auth = args[0]
-            challenge = self.challenges.pop(connection, None)
+            challenge = self.challenges.get(connection)
             valid = (
                 challenge is not None
                 and auth["kind"] == 22242
@@ -42,7 +42,7 @@ class RecipientRelay:
                 and sdk.Event.from_json(json.dumps(auth)).verify()
             )
             if valid:
-                self.authenticated[connection] = auth["pubkey"]
+                self.authenticated.setdefault(connection, set()).add(auth["pubkey"])
             self.pending.append((connection, ["OK", auth["id"], valid, ""]))
         elif verb == "EVENT":
             self.publish(args[0])
@@ -57,14 +57,20 @@ class RecipientRelay:
         # and private request can succeed while silently omitting private events.
         if (
             self.require_auth
-            and connection not in self.authenticated
             and all(f.get("kinds") == [1059] for f in filters)
+            and any(
+                set(f["#p"]) - self.authenticated.get(connection, set())
+                for f in filters
+            )
         ):
+            # A NIP-42 challenge remains valid for subsequent keys on this socket.
+            new_challenge = connection not in self.challenges
             challenge = self.challenges.setdefault(connection, uuid4().hex)
             self.pending.append(
                 (connection, ["CLOSED", sub, "auth-required: recipient"])
             )
-            self.pending.append((connection, ["AUTH", challenge]))
+            if new_challenge:
+                self.pending.append((connection, ["AUTH", challenge]))
             return
         rules = [sdk.Filter.from_json(json.dumps(f)) for f in filters]
         self.subscriptions[key] = rules
@@ -83,7 +89,7 @@ class RecipientRelay:
     def matches(self, connection, rule, event):
         if self.require_auth and event.kind().as_u16() == 1059:
             recipients = {p.to_hex() for p in event.tags().public_keys()}
-            if self.authenticated.get(connection) not in recipients:
+            if not recipients.intersection(self.authenticated.get(connection, set())):
                 return False
         return rule.match_event(event)
 

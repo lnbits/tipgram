@@ -1,211 +1,40 @@
-* {
-  box-sizing: border-box;
+/* Let the LNbits page background show through the sandboxed frame. */
+body.body--light,
+body.body--dark {
+  background: transparent;
 }
-:root {
-  color-scheme: dark;
-  font-family: Inter, system-ui, sans-serif;
-  background: #13181c;
-  color: #f2f5f5;
+
+#tipgram main {
+  max-width: 70rem;
+  margin-inline: auto;
 }
-body {
-  margin: 0;
+
+.tipgram-grow {
+  flex: 1 1 14rem;
+  min-width: 0;
 }
-main {
-  max-width: 48rem;
-  margin: auto;
-  padding: clamp(1rem, 4vw, 3rem);
-}
-header,
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.75rem;
-}
-header {
-  justify-content: space-between;
-  margin-bottom: 1.7rem;
-}
-h1,
-h2,
-p {
-  margin: 0;
-}
-h1 {
-  font-size: 2.2rem;
-  letter-spacing: -0.04em;
-}
-h2 {
-  font-size: 1.2rem;
-  margin-bottom: 0.6rem;
-}
-p,
-#connections {
-  color: #bfc9cb;
-  font-size: 0.94rem;
-  line-height: 1.5;
-}
-header p {
-  margin-top: 0.25rem;
-}
-#status {
-  border: 1px solid #57636a;
-  border-radius: 1rem;
-  padding: 0.3rem 0.8rem;
-}
-#status[data-running='true'] {
-  color: #8ce2c2;
-  border-color: #42806b;
-}
-section {
-  padding: 1.4rem;
-  border: 1px solid #364248;
-  border-radius: 0.75rem;
-  margin-bottom: 1rem;
-  background: #1b2328;
-}
-label {
-  display: block;
-  font-weight: 600;
-  margin: 1rem 0 0.35rem;
-}
-code,
-input,
-textarea,
-li {
-  font-family: 'IBM Plex Mono', ui-monospace, monospace;
-}
-input,
-textarea {
-  display: block;
-  width: 100%;
-  margin: 0.5rem 0 1rem;
-  border: 1px solid #556269;
-  border-radius: 0.35rem;
-  background: #12191d;
-  color: inherit;
-  padding: 0.65rem;
-  font-size: 0.94rem;
-}
-textarea {
-  resize: vertical;
-}
-button {
-  background: #9ae9cb;
-  border: 0;
-  border-radius: 0.4rem;
-  color: #14352a;
-  padding: 0.6rem 1rem;
-  font: inherit;
-  font-weight: 650;
-  cursor: pointer;
-}
-button:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-:focus-visible {
-  outline: 2px solid #8ce2c2;
-  outline-offset: 2px;
-}
-ul {
-  margin: 0;
-  padding: 0;
-}
-li {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  padding-block: 0.5rem;
-  overflow-wrap: anywhere;
-  line-height: 1.5;
-}
-li strong,
-li small {
-  display: block;
-}
-li strong {
-  font-family: Inter, system-ui, sans-serif;
-}
-li small {
-  color: #bfc9cb;
-}
-#notice {
-  min-height: 1.5em;
-}
-#notice[data-error='true'] {
-  color: #ffbbab;
-}
-dialog {
-  width: min(36rem, calc(100% - 2rem));
-  max-height: 85vh;
-  overflow: auto;
-  border: 1px solid #556269;
-  border-radius: 0.75rem;
-  padding: 1.5rem;
-  background: #1b2328;
-  color: inherit;
-}
-dialog::backdrop {
-  background: rgb(0 0 0 / 65%);
-}
-.secondary {
-  background: #33434a;
-  color: #eef5f3;
-}
-.user-filters {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 1rem;
-}
-.user-filters > label:first-child {
-  flex: 1;
-  min-width: 12rem;
-}
-.checkbox {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  white-space: nowrap;
-}
-.checkbox input {
-  width: auto;
-  margin: 0;
-}
-table {
-  border-collapse: collapse;
+
+.tipgram-users table {
   width: 100%;
   table-layout: fixed;
-  margin: 0.5rem 0;
 }
-th,
-td {
-  padding: 0.6rem 0.4rem;
-  text-align: left;
-  border-bottom: 1px solid #364248;
+
+.tipgram-users td {
+  white-space: normal;
   overflow-wrap: anywhere;
 }
-th:nth-child(2) {
-  width: 50%;
+
+.tipgram-users th:last-child {
+  width: 7rem;
 }
-td:nth-child(2) {
-  font:
-    0.85rem 'IBM Plex Mono',
-    ui-monospace,
-    monospace;
+
+@media (max-width: 599px) {
+  .tipgram-users.q-table__container :is(th, td) {
+    padding-inline: 4px;
+  }
 }
-#block-npub {
-  flex: 1;
-  min-width: 10rem;
-  margin: 0;
-}
-#settings-notice {
-  color: #ffd39e;
-  margin: 0.75rem 0;
-}
-[hidden] {
-  display: none !important;
+
+.tipgram-relays td:first-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

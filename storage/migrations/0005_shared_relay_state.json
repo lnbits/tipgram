@@ -1,0 +1,18 @@
+{
+  "operations": [
+    {
+      "op": "add_field",
+      "table": "bots",
+      "field": "groups_json",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "op": "add_field",
+      "table": "bots",
+      "field": "sockets_json",
+      "type": "string",
+      "default": ""
+    }
+  ]
+}

@@ -56,6 +56,8 @@ const encode = value => crypto.encodeNip19({prefix: 'npub', value}).encoded
 const walletApi = {host, lightning, encode, listCurrencies, rate}
 const eventJson = event => ({eventJson: json(event)})
 
+const savedBotRows = new WeakMap()
+
 function readBot(create = false) {
   const page = host.storageGetPaginated({
     table: 'bots',
@@ -71,6 +73,20 @@ function readBot(create = false) {
   if (row) {
     const bot = JSON.parse(row.value_json)
     bot.id = row.id
+    if (row.groups_json) bot.groups = JSON.parse(row.groups_json)
+    if (row.sockets_json) bot.sockets = JSON.parse(row.sockets_json)
+    savedBotRows.set(bot, row)
+    if (!bot.sharedRelaySockets) {
+      // LNbits closes extension sockets on upgrade. Rebuild only transport state.
+      bot.sockets = {}
+      delete bot.groupReader
+      delete bot.groupClosing
+      delete bot.groupCursor
+      delete bot.groupReadsLeft
+      delete bot.closeOnRotate
+      bot.sharedRelaySockets = true
+      save(bot)
+    }
     // Older room/group replies recorded one origin. Older DMs recorded none.
     for (const item of bot.outgoing) {
       if (!item.delivery)
@@ -88,7 +104,9 @@ function readBot(create = false) {
     npub,
     running: false,
     since: 0,
-    relays: [],
+    relays: ['wss://relay.nostr.com'],
+    splitJobs: true,
+    sharedRelaySockets: true,
     rooms: [],
     sockets: {},
     groups: {},
@@ -100,15 +118,30 @@ function readBot(create = false) {
     cursor: 0,
     advertisement: null
   }
+  advertise(bot)
   save(bot)
   return bot
 }
 
 function save(bot) {
-  host.storageSet({
-    table: 'bots',
-    dataJson: json({id: bot.id, value_json: json(bot)})
-  })
+  // Keep group tickets and socket state in separate columns. A relay ACK
+  // should only write transport changes, even with 32 group tickets stored.
+  const {groups, sockets, ...config} = bot
+  const previous = savedBotRows.get(bot)
+  const value_json = json(config)
+  const groups_json = json(groups)
+  const sockets_json = json(sockets)
+  const data = {id: bot.id, value_json}
+  if (previous?.groups_json !== groups_json) data.groups_json = groups_json
+  if (previous?.sockets_json !== sockets_json) data.sockets_json = sockets_json
+  if (
+    previous?.value_json === value_json &&
+    data.groups_json === undefined &&
+    data.sockets_json === undefined
+  )
+    return
+  host.storageSet({table: 'bots', dataJson: json(data)})
+  savedBotRows.set(bot, {value_json, groups_json, sockets_json})
 }
 
 // Keep ciphertext outside the frequently updated bot record. A fixed set of
@@ -156,6 +189,7 @@ function state(bot) {
 
 export function getState() {
   const bot = readBot(true)
+  closeRetiredSockets(bot)
   if (!bot.splitJobs && bot.relays.length) {
     prune(bot, now())
     schedule(bot, bot.running)
@@ -252,7 +286,7 @@ export function setGroupSubscription(input) {
     for (const item of bot.outgoing) if (item.group === pubkey) item.expires = 0
   }
   save(bot)
-  if (!subscribed && bot.groupReader?.group === pubkey) closeGroupReader(bot)
+  syncConnectedGroups(bot)
   return ok(state(bot))
 }
 
@@ -315,18 +349,33 @@ function advertise(bot) {
 }
 
 export function saveSettings(input) {
-  const {relays, rooms, banned, profile, nsec} = JSON.parse(input)
+  const bot = readBot(true)
+  const settings = JSON.parse(input)
+  const {rooms = bot.rooms, banned, profile, nsec, relay} = settings
+  let {relays = bot.relays} = settings
+  // Apply single-row edits to the stored list, including edits from another tab.
+  if (relay !== undefined) {
+    const url = relayUrl(relay?.url)
+    if (
+      !url ||
+      typeof relay.enabled !== 'boolean' ||
+      settings.relays !== undefined
+    )
+      return fail('Choose a valid wss:// relay URL to add or remove.')
+    if (relay.enabled && bot.relays.includes(url))
+      return fail('This relay is already configured.')
+    relays = relay.enabled
+      ? [...bot.relays, url]
+      : bot.relays.filter(item => item !== url)
+  }
   if (!Array.isArray(relays) || relays.length > 3 || !relays.every(relayUrl))
     return fail(
-      'Enter one to three wss:// relay URLs (up to 128 characters each).'
+      'Enter up to three wss:// relay URLs (up to 128 characters each).'
     )
   if (!Array.isArray(rooms) || rooms.length > 16 || !rooms.every(roomAddress))
     return fail(
       'Enter up to 16 public room addresses in the form 34550:<owner hex>:<room>.'
     )
-  const bot = readBot(true)
-  if (bot.running && !relays.length)
-    return fail('Stop the bot before removing all relays.')
   const nextProfile =
     profile === undefined ? bot.profile : cleanProfile(profile)
   if (profile !== undefined && !nextProfile)
@@ -355,10 +404,7 @@ export function saveSettings(input) {
   const changedKey = secret !== bot.secret
   if (changedKey) {
     const pub = crypto.getPublicKey({privateKey: secret}).publicKey
-    const close = [
-      ...Object.values(bot.sockets).map(s => s.id),
-      bot.groupReader?.id
-    ].filter(Boolean)
+    retireSockets(bot, [])
     Object.assign(bot, {
       pub,
       npub: encode(pub),
@@ -366,22 +412,16 @@ export function saveSettings(input) {
       since: now(),
       groups: {},
       retired: [],
-      sockets: {},
       inbox: [],
       outgoing: [],
       wraps: {},
       seen: {},
       inboxGeneration: (bot.inboxGeneration || 0) + 1,
       decrypting: false,
-      groupReader: null,
-      groupClosing: null,
       lookup: null,
       advertisement: null,
       profileEvent: null
     })
-    // Commit the new signer and its empty subscriptions together. The original
-    // storage and scheduler ID continues to own all financial records.
-    bot.closeOnRotate = [...(bot.closeOnRotate || []), ...close]
   }
   bot.relays = nextRelays
   const relaysChanged = json(nextRelays) !== json(previousRelays)
@@ -414,10 +454,15 @@ export function saveSettings(input) {
     for (const url of Object.keys(item.delivery))
       if (!bot.relays.includes(url)) delete item.delivery[url]
   }
+  if (!nextRelays.length && (relaysChanged || bot.running)) {
+    stopBot(bot)
+    return ok(state(bot))
+  }
+  if (relaysChanged) retireSockets(bot, nextRelays)
   prune(bot, now())
   bot.inbox = bot.inbox.filter(item => bot.relays.includes(item.origin))
   save(bot)
-  closeOldIdentity(bot)
+  closeRetiredSockets(bot)
   if (bot.running) refresh(bot, removedRooms)
   if (
     bot.relays.length &&
@@ -427,7 +472,17 @@ export function saveSettings(input) {
   return ok(state(bot))
 }
 
-function closeOldIdentity(bot) {
+// Keep the existing close queue so an interrupted removal or key change can resume.
+function retireSockets(bot, keepRelays) {
+  const close = (bot.closeOnRotate ||= [])
+  for (const [url, socket] of Object.entries(bot.sockets)) {
+    if (keepRelays.includes(url)) continue
+    if (socket.id) close.push(socket.id)
+    delete bot.sockets[url]
+  }
+}
+
+function closeRetiredSockets(bot) {
   while (bot.closeOnRotate?.length) {
     const connectionId = bot.closeOnRotate.shift()
     save(bot)
@@ -458,17 +513,21 @@ export function setRunning(input) {
     save(bot)
     connectNext(bot)
   } else {
-    if (bot.running) bot.inboxGeneration = (bot.inboxGeneration || 0) + 1
-    bot.running = false
-    bot.inbox = []
-    for (const item of bot.outgoing) item.expires = 0
-    prune(bot, now())
-    save(bot)
-    closeGroupReader(bot)
-    for (const url of Object.keys(bot.sockets)) closeSocket(bot, url)
-    schedule(bot, false)
+    stopBot(bot)
   }
   return ok(state(bot))
+}
+
+function stopBot(bot) {
+  if (bot.running) bot.inboxGeneration = (bot.inboxGeneration || 0) + 1
+  bot.running = false
+  bot.inbox = []
+  for (const item of bot.outgoing) item.expires = 0
+  prune(bot, now())
+  retireSockets(bot, [])
+  save(bot)
+  schedule(bot, false)
+  closeRetiredSockets(bot)
 }
 
 function send(socket, message) {
@@ -494,85 +553,132 @@ function subscribe(bot, url) {
     ])
 }
 
-function currentGroup(bot, reader) {
-  const group = bot.groups[reader.group]
-  if (
-    group &&
-    group.subscribed !== false &&
-    !group.conflict &&
-    group.key === reader.key &&
-    bot.relays.includes(reader.url)
-  )
-    return group
+function isActiveGroup(group) {
+  return group && group.subscribed !== false && !group.conflict
 }
 
-function subscribeGroup(reader) {
-  // Gift wrap timestamps may be randomized up to two days into the past.
-  send(reader, [
+function activeGroups(bot) {
+  return Object.entries(bot.groups).filter(([, group]) => isActiveGroup(group))
+}
+
+function subscribeGroup(socket, key, since = now() - 3 * 86400) {
+  // The epoch pubkey is also the subscription ID (64 characters, NIP-01).
+  send(socket, [
     'REQ',
-    reader.sub,
-    {kinds: [1059], '#p': [reader.key], since: now() - 3 * 86400, limit: 100}
+    key,
+    {
+      kinds: [1059],
+      '#p': [key],
+      since,
+      limit: 100
+    }
   ])
 }
 
-function closeGroupReader(bot) {
-  const reader = bot.groupReader
-  if (!reader) return
-  bot.groupClosing = reader.id
-  delete bot.groupReader
-  save(bot)
-  host.websocketClose({connectionId: reader.id})
+function subscribeGroupProfiles(socket, groups) {
+  if (groups.length) {
+    // Relays can silently omit private messages from mixed public/private REQs.
+    send(socket, [
+      'REQ',
+      'group-profiles',
+      {
+        kinds: [0],
+        authors: groups.map(([pub]) => pub),
+        limit: groups.length
+      }
+    ])
+  } else send(socket, ['CLOSE', 'group-profiles'])
 }
 
-function advanceGroupReader(bot, newSweep = false) {
-  // Keep one extra socket per bot, regardless of its number of groups or relays.
-  const routes = Object.entries(bot.groups)
-    .filter(([, g]) => g.subscribed !== false && !g.conflict)
-    .flatMap(([group, g]) => bot.relays.map(url => ({group, key: g.key, url})))
-  if (newSweep) {
-    delete bot.groupClosing // Recover if the host restarted during a close.
-    bot.groupReadsLeft = Math.min(8, routes.length)
+function syncGroups(bot, url) {
+  if (!bot.running) return
+  const socket = bot.sockets[url]
+  const groups = activeGroups(bot)
+  const wanted = new Set(groups.map(([, group]) => group.key))
+  const subscriptions = (socket.groups ||= {})
+  let changed = false
+  for (const key of Object.keys(subscriptions)) {
+    if (wanted.has(key)) continue
+    send(socket, ['CLOSE', key])
+    delete subscriptions[key]
+    if (socket.authKeys) delete socket.authKeys[key]
+    changed = true
   }
-  if (!routes.length) {
-    closeGroupReader(bot)
-    return
+  const since = now() - 3 * 86400
+  for (const key of wanted) {
+    if (subscriptions[key]) continue
+    subscribeGroup(socket, key, since)
+    subscriptions[key] = true
+    changed = true
   }
-  if (!bot.groupReadsLeft || bot.groupClosing) return
-  const index = (bot.groupCursor || 0) % routes.length
-  const route = routes[index]
-  const reader = bot.groupReader
-  if (
-    reader &&
-    (reader.retry ||
-      reader.url !== route.url ||
-      reader.group !== route.group ||
-      reader.key !== route.key)
-  ) {
-    // The host frees the socket quota when it dispatches the close callback.
-    closeGroupReader(bot)
-    return
+  if (changed) {
+    subscribeGroupProfiles(socket, groups)
+    save(bot)
   }
-  bot.groupCursor = index + 1
-  bot.groupReadsLeft--
-  save(bot)
-  const id = host.websocketOpen({
-    url: route.url,
-    name: 'private-groups'
-  }).connectionId
-  if (reader?.id === id) return
-  bot.groupReader = {id, ...route, sub: 'group'}
-  save(bot)
-  subscribeGroup(bot.groupReader)
+  authenticateNext(bot, url)
 }
 
-function authenticate(bot, socket, url, challenge, privateKey) {
-  const unsigned = crypto.buildAuthEvent({relay: url, challenge}).eventJson
+function syncConnectedGroups(bot, origin) {
+  if (bot.sockets[origin]?.id) syncGroups(bot, origin)
+  for (const url of bot.relays) {
+    if (url !== origin && bot.sockets[url]?.id) syncGroups(bot, url)
+  }
+}
+
+// Send one proof per callback. The relay's OK drives the next key so large
+// memberships don't use one invocation's entire WASM fuel allowance.
+function authenticateNext(bot, url) {
+  const socket = bot.sockets[url]
+  if (!socket.challenge) return
+  const auth = socket.authKeys
+  const keys = [bot.pub, ...Object.keys(socket.groups || {})]
+  const clock = now()
+  const key =
+    keys.find(key => !auth[key]) ||
+    keys.find(key => auth[key]?.retryAt <= clock)
+  if (!key) return
+  const secret =
+    key === bot.pub
+      ? bot.secret
+      : activeGroups(bot).find(([, group]) => group.key === key)?.[1].secret
+  if (!secret) return
+  const unsigned = crypto.buildAuthEvent({
+    relay: url,
+    challenge: socket.challenge
+  }).eventJson
   const event = JSON.parse(
-    crypto.signEvent({eventJson: unsigned, privateKey}).eventJson
+    crypto.signEvent({eventJson: unsigned, privateKey: secret}).eventJson
   )
-  socket.auth = event.id
+  auth[key] = {id: event.id, retryAt: clock + 60}
   save(bot)
   send(socket, ['AUTH', event])
+}
+
+function handleAuthResult(bot, url, id, accepted) {
+  const socket = bot.sockets[url]
+  const key = Object.keys(socket.authKeys || {}).find(
+    key => socket.authKeys[key]?.id === id
+  )
+  if (!key) return false
+  if (accepted) {
+    socket.authKeys[key] = true
+    if (key === bot.pub) {
+      delete socket.resubscribe
+      subscribe(bot, url)
+      if (bot.running) {
+        send(socket, ['EVENT', bot.advertisement])
+        if (Object.keys(socket.groups || {}).length)
+          subscribeGroupProfiles(socket, activeGroups(bot))
+      }
+      sendMetadata(bot, url, true)
+    } else {
+      socket.groups[key] = true
+      subscribeGroup(socket, key)
+    }
+  }
+  authenticateNext(bot, url)
+  if (accepted) save(bot)
+  return true
 }
 
 function sendMetadata(bot, url, force = false) {
@@ -673,12 +779,17 @@ function connectNext(bot) {
     if (!bot.relays.includes(active)) closeSocket(bot, active)
   }
   const id = host.websocketOpen({url, name: url}).connectionId
-  if (id !== bot.sockets[url]?.id || bot.sockets[url]?.resubscribe) {
-    bot.sockets[url] = {id}
+  let socket = bot.sockets[url]
+  if (id !== socket?.id) {
+    socket = bot.sockets[url] = {id, resubscribe: true}
+  }
+  if (socket.resubscribe) {
+    delete socket.resubscribe
     save(bot)
     subscribe(bot, url)
-    send(bot.sockets[url], ['EVENT', bot.advertisement])
+    send(socket, ['EVENT', bot.advertisement])
   }
+  syncGroups(bot, url)
 }
 
 function prune(bot, clock) {
@@ -703,9 +814,8 @@ function prune(bot, clock) {
 export function maintain() {
   const bot = readBot()
   if (bot?.running) {
-    closeOldIdentity(bot)
+    closeRetiredSockets(bot)
     connectNext(bot)
-    advanceGroupReader(bot, true)
   }
   return ok({})
 }
@@ -815,11 +925,14 @@ export function maintainProfiles() {
 
 function processGift(bot, event, origin) {
   const target = single(event, 'p')
-  const group = Object.values(bot.groups).find(
-    g => g.key === target && g.subscribed !== false && !g.conflict
-  )
-  if (!group && target !== bot.pub) return
-  const inner = openGift(crypto, event, group ? group.secret : bot.secret)
+  const secret =
+    target === bot.pub
+      ? bot.secret
+      : Object.values(bot.groups).find(
+          group => group.key === target && isActiveGroup(group)
+        )?.secret
+  if (!secret) return
+  const inner = openGift(crypto, event, secret)
   if (
     !inner ||
     inner.pubkey === bot.pub ||
@@ -829,7 +942,9 @@ function processGift(bot, event, origin) {
     return
   if (inner.kind === 1014) {
     if (target !== bot.pub) return
-    const old = bot.groups[inner.pubkey]?.key
+    const previous = bot.groups[inner.pubkey]
+    const old = previous?.key
+    const wasConflict = !!previous?.conflict
     if (!acceptTicket(crypto, bot, inner)) return
     const current = bot.groups[inner.pubkey]
     if (old && old !== current.key) bot.retired.push(old)
@@ -842,14 +957,17 @@ function processGift(bot, event, origin) {
     }
     prune(bot, now())
     save(bot)
-    // The next maintenance run opens the current epoch's reader and collects backlog.
+    if (current.key !== old || !!current.conflict !== wasConflict)
+      syncConnectedGroups(bot, origin)
     return
   }
   if (inner.kind !== 14) return
-  if (group) {
+  if (target !== bot.pub) {
     const identity = single(inner, 'h')
+    const group = bot.groups[identity]
     if (
-      bot.groups[identity] !== group ||
+      !isActiveGroup(group) ||
+      group.key !== target ||
       inner.created_at < (group.resumedAt || 0)
     )
       return
@@ -1053,10 +1171,9 @@ function deliverTipReceipt(bot, entry, checkpoint) {
   for (const url of relays) deliver(bot, url, [item])
 }
 
-function updateGroupName(bot, reader, event) {
-  if (!reader || event.pubkey !== reader.group || event.content.length > 16000)
-    return
-  const group = bot.groups[reader.group]
+function updateGroupName(bot, event) {
+  const group = bot.groups[event.pubkey]
+  if (!isActiveGroup(group) || event.content.length > 16000) return
   const previous = group.profile
   if (
     previous &&
@@ -1083,7 +1200,7 @@ function updateGroupName(bot, reader, event) {
   save(bot)
 }
 
-function handleEvent(bot, url, event, reader) {
+function handleEvent(bot, url, event, recipient) {
   if (
     !bot.relays.includes(url) ||
     !eventShape(event) ||
@@ -1092,11 +1209,10 @@ function handleEvent(bot, url, event, reader) {
     return
   const clock = now()
   if (event.kind === 0) {
-    updateGroupName(bot, reader, event)
+    updateGroupName(bot, event)
   } else if (event.kind === 9) {
     const room = single(event, 'a')
     if (
-      reader ||
       !bot.rooms.includes(room) ||
       !parseCommand(event.content, bot.npub, bot.pub) ||
       !verified(crypto, event)
@@ -1105,8 +1221,9 @@ function handleEvent(bot, url, event, reader) {
     reply(bot, event, {origin: url, room})
   } else if (event.kind === 1059) {
     const target = single(event, 'p')
-    if (target !== (reader ? reader.key : bot.pub)) return
-    const receipt = (reader ? reader.key + ':' : '') + event.id + ':' + url
+    if (target !== recipient) return
+    const receipt =
+      (target !== bot.pub ? target + ':' : '') + event.id + ':' + url
     if (bot.wraps[receipt] > clock || event.content.length > 24000) return
     const row = acceptEnvelope(host, bot, event, url, clock, WINDOW, 1, () =>
       verified(crypto, event)
@@ -1121,32 +1238,15 @@ export function relayEvent(input) {
   const message = JSON.parse(input)
   const bot = readBot()
   if (!bot) return ok({})
-  if (
-    bot.groupClosing &&
-    message.connectionId === bot.groupClosing &&
-    message.type === 'closed'
-  ) {
-    delete bot.groupClosing
-    save(bot)
-    if (bot.running) advanceGroupReader(bot)
-    return ok({})
-  }
-  const reader =
-    bot.groupReader?.id === message.connectionId ? bot.groupReader : null
-  const url =
-    reader?.url ||
-    Object.keys(bot.sockets).find(
-      url => bot.sockets[url].id === message.connectionId
-    )
+  const url = Object.keys(bot.sockets).find(
+    url => bot.sockets[url].id === message.connectionId
+  )
   if (!url) return ok({})
   if (message.type === 'closed') {
-    if (reader) delete bot.groupReader
-    else delete bot.sockets[url]
+    delete bot.sockets[url]
     save(bot)
-    if (reader && bot.running) advanceGroupReader(bot)
     return ok({})
   }
-  if (reader && !currentGroup(bot, reader)) return ok({})
   if (
     message.type !== 'message' ||
     typeof message.text !== 'string' ||
@@ -1160,9 +1260,8 @@ export function relayEvent(input) {
     return ok({})
   }
   if (!Array.isArray(frame)) return ok({})
-  const socket = reader || bot.sockets[url]
+  const socket = bot.sockets[url]
   if (
-    !reader &&
     bot.lookup &&
     socket.lookup === bot.lookup.id &&
     frame[1] === bot.lookup.id
@@ -1180,7 +1279,6 @@ export function relayEvent(input) {
     return ok({})
   }
   if (
-    !reader &&
     frame[0] === 'OK' &&
     frame[1] === bot.profileEvent?.id &&
     frame[2] === true
@@ -1190,77 +1288,46 @@ export function relayEvent(input) {
     return ok({})
   }
   if (!bot.running && !['AUTH', 'OK'].includes(frame[0])) return ok({})
-  const sub = reader ? reader.sub : 'chat'
-  const publicSub = reader ? sub + '-profile' : 'rooms'
-  if (
-    frame[0] === 'EVENT' &&
-    ((frame[1] === sub && frame[2]?.kind === 1059) ||
-      (frame[1] === publicSub && frame[2]?.kind === (reader ? 0 : 9)))
-  )
-    handleEvent(bot, url, frame[2], reader)
-  if (
-    frame[0] === 'CLOSED' &&
-    (frame[1] === sub || (!reader && frame[1] === 'rooms' && bot.rooms.length))
-  ) {
-    if (reader) reader.retry = true
-    else socket.resubscribe = true
-    save(bot)
-  }
-  if (reader && !reader.auth) {
-    // Some relays silently withhold gift wraps when a REQ also asks for public metadata.
-    if (frame[0] === 'EOSE' && frame[1] === sub)
-      send(reader, [
-        'REQ',
-        publicSub,
-        {kinds: [0], authors: [reader.group], limit: 1}
-      ])
-    if (
-      (frame[0] === 'EOSE' || frame[0] === 'CLOSED') &&
-      frame[1] === publicSub
+  const [type, sub, value] = frame
+  if (type === 'EVENT') {
+    if (sub === 'chat' && value?.kind === 1059)
+      handleEvent(bot, url, value, bot.pub)
+    else if (
+      hexKey.test(sub) &&
+      socket.groups?.[sub] !== undefined &&
+      value?.kind === 1059
     )
-      advanceGroupReader(bot)
-  }
-  if (
-    frame[0] === 'AUTH' &&
-    typeof frame[1] === 'string' &&
-    frame[1].length &&
-    frame[1].length <= 512
-  ) {
-    authenticate(
-      bot,
-      socket,
-      url,
-      frame[1],
-      reader ? currentGroup(bot, reader).secret : bot.secret
+      handleEvent(bot, url, value, sub)
+    else if (
+      (sub === 'rooms' && value?.kind === 9) ||
+      (sub === 'group-profiles' && value?.kind === 0)
     )
+      handleEvent(bot, url, value)
+  }
+  if (type === 'CLOSED') {
+    if (sub === 'chat' || (sub === 'rooms' && bot.rooms.length)) {
+      socket.resubscribe = true
+      save(bot)
+    } else if (hexKey.test(sub) && socket.groups?.[sub]) {
+      socket.groups[sub] = false
+      save(bot)
+    }
   }
   if (
-    reader?.auth &&
-    frame[0] === 'OK' &&
-    frame[1] === reader.auth &&
-    frame[2] === false
+    type === 'AUTH' &&
+    typeof sub === 'string' &&
+    sub.length &&
+    sub.length <= 512
   ) {
-    reader.retry = true
-    save(bot)
+    if (socket.challenge !== sub) {
+      socket.challenge = sub
+      socket.authKeys = {}
+    }
+    authenticateNext(bot, url)
   }
-  if (frame[0] === 'OK' && frame[2] === true && hexKey.test(frame[1])) {
-    if (socket.auth === frame[1]) {
-      delete socket.auth
-      if (reader) {
-        // Ignore delayed EOSE from the pre-authentication subscription.
-        if (reader.sub !== 'group-auth') send(reader, ['CLOSE', reader.sub])
-        reader.sub = 'group-auth'
-        delete reader.retry
-        save(bot)
-        subscribeGroup(reader)
-      } else {
-        save(bot)
-        subscribe(bot, url)
-        if (bot.running && bot.relays.includes(url))
-          send(socket, ['EVENT', bot.advertisement])
-        sendMetadata(bot, url, true)
-      }
-    } else if (!reader) {
+  if (type === 'OK' && hexKey.test(sub) && typeof value === 'boolean') {
+    if (handleAuthResult(bot, url, sub, value)) return ok({})
+    if (value) {
       const item = bot.outgoing.find(
         item =>
           item.id === frame[1] &&

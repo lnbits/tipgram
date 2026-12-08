@@ -29,11 +29,16 @@ The **Users** table includes senders and tip recipients with a wallet, plus peop
 | `/price EUR` | Quote one bitcoin in euros. Omit the currency for USD. |
 | `/invoice 1000` | Create a 1,000-sat invoice. The bot sends the requester a private DM when LNbits confirms payment. |
 | `/balance` | Send the requester their balance in a one-to-one DM, including when asked in a group. |
+| `/tip <npub or Lightning address> EUR 5.50 coffee` | Convert €5.50 to whole sats at the LNbits rate and tip that amount. |
 | `/tip nostr:<npub> 100 thanks` | Send 100 sats to that Nostr user, creating their wallet on their first tip. An Anagram nprofile mention also works. |
 | `/tip alice@example.org 100 thanks` | Pay a Lightning address. The provider receives the memo if it supports comments. |
 | `/tip <bolt11> thanks` | Pay the amount on a fixed, whole-sat invoice and record the memo on the outgoing payment. |
 
 In a public room, private group or multi-person DM, prefix a tip with `nostr:<bot npub>` to select which bot should spend. In a one-to-one DM, a bare `/tip` is enough. Select recipients by their Nostr key or Lightning address. A display name alone cannot identify a payee.
+
+Put the currency before the amount. For example, `EUR 5.50` means euros, while `500 coffee` means 500 sats with a memo. Tipgram uses the currencies enabled in LNbits, rounds down to whole sats, and saves the conversion before paying. A BOLT11 invoice sets its own amount.
+
+After a confirmed tip to an npub, the payment job sends a private receipt with the sender’s profile name (or npub), the sats received, and the original fiat amount if specified. Tipgram publishes the same encrypted receipt to the bot’s configured relays. The recipient’s client needs to read at least one of those relays.
 
 The operator owns the LNbits wallets. Each bot links a full Nostr pubkey to a separate wallet. The visible wallet name keeps `npub1`, five characters of the key and its last five characters. The host grants spending on each newly created wallet up to the instance limit. The operator can reduce or revoke that wallet’s background spending grant. Under **Users**, enter an npub or use the Block button on its row to block commands and incoming tips for that identity. An external Lightning address or invoice does not identify a Nostr user. Tipgram also checks its own invoices against the block list.
 

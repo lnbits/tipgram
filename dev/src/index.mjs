@@ -7,6 +7,7 @@ import {
   isBanned,
   markInvoicePaid,
   maintainPayments,
+  acknowledgeTipReceipt,
   rememberRelay
 } from './wallets.mjs'
 import {
@@ -52,7 +53,7 @@ const WINDOW = 900
 const MAX_PENDING = 24
 const MAX_CACHED = 256
 const encode = value => crypto.encodeNip19({prefix: 'npub', value}).encoded
-const walletApi = {host, lightning, encode}
+const walletApi = {host, lightning, encode, listCurrencies, rate}
 const eventJson = event => ({eventJson: json(event)})
 
 function readBot(create = false) {
@@ -655,6 +656,7 @@ function deliver(bot, url, entries = bot.outgoing) {
 }
 
 function publishCached(bot, socket, item) {
+  if (item.recipient && isBanned(bot, item.recipient)) return
   const event = readMessage(bot, 'outgoing', item)
   if (event) send(socket, ['EVENT', event])
 }
@@ -781,7 +783,13 @@ export function retryMessages() {
 export function checkPayments() {
   const bot = readBot()
   if (bot?.running)
-    maintainPayments(host, bot, now(), entry => deliverNotice(bot, entry))
+    maintainPayments(
+      host,
+      bot,
+      now(),
+      entry => deliverNotice(bot, entry),
+      (entry, checkpoint) => deliverTipReceipt(bot, entry, checkpoint)
+    )
   return ok({})
 }
 
@@ -1000,6 +1008,51 @@ function deliverNotice(bot, entry) {
   return true
 }
 
+function deliverTipReceipt(bot, entry, checkpoint) {
+  const clock = now()
+  const relays = bot.relays.filter(url => !entry.acked?.includes(url))
+  if (!relays.some(url => bot.sockets[url]?.id)) return
+  // The message retry job owns this cached copy until it expires.
+  const cached = bot.outgoing.find(
+    item => item.receipt === entry.id && item.expires > clock
+  )
+  if (cached) {
+    checkpoint(cached.expires - clock)
+    return
+  }
+  if (bot.outgoing.length >= MAX_CACHED) return
+  if (!entry.gift) {
+    const profile = host.storageGet({
+      table: 'wallets',
+      id: bot.id + ':' + entry.sender
+    }).dataJson
+    const name = (profile && JSON.parse(profile).name) || encode(entry.sender)
+    entry.gift = wrap(
+      bot,
+      {
+        kind: 14,
+        created_at: clock,
+        tags: [['p', entry.recipient]],
+        content: name + ' sent you ' + entry.amountText + '.'
+      },
+      entry.recipient
+    )
+    // Keep this exact gift across traps, relay outages, restarts and cache expiry.
+    checkpoint(60)
+  }
+  const item = {
+    ...storeMessage(bot, 'outgoing', entry.gift),
+    expires: clock + WINDOW,
+    receipt: entry.id,
+    recipient: entry.recipient,
+    delivery: Object.fromEntries(relays.map(url => [url, false]))
+  }
+  bot.outgoing.push(item)
+  save(bot)
+  checkpoint(WINDOW)
+  for (const url of relays) deliver(bot, url, [item])
+}
+
 function updateGroupName(bot, reader, event) {
   if (!reader || event.pubkey !== reader.group || event.content.length > 16000)
     return
@@ -1208,8 +1261,15 @@ export function relayEvent(input) {
         sendMetadata(bot, url, true)
       }
     } else if (!reader) {
-      const item = bot.outgoing.find(item => item.id === frame[1])
-      if (item && url in item.delivery && item.delivery[url] !== true) {
+      const item = bot.outgoing.find(
+        item =>
+          item.id === frame[1] &&
+          url in item.delivery &&
+          item.delivery[url] !== true
+      )
+      if (item) {
+        if (item.receipt)
+          acknowledgeTipReceipt(host, item.receipt, frame[1], url, bot.relays)
         item.delivery[url] = true
         if (item.retries) delete item.retries[url]
         save(bot)

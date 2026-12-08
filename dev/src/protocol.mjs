@@ -99,7 +99,7 @@ function decodeKey(token, prefixes) {
   const hex = bytes => bytes.map(b => b.toString(16).padStart(2, '0')).join('')
   if (prefix !== 'nprofile') return bytes.length === 32 ? hex(bytes) : null
   let key = null
-  for (let i = 0; i < bytes.length;) {
+  for (let i = 0; i < bytes.length; ) {
     const type = bytes[i++],
       length = bytes[i++]
     if (length === undefined || i + length > bytes.length) return null
@@ -303,6 +303,8 @@ export const helpText = [
   '/invoice 1000 — receive 1,000 sats and get a paid notification',
   '/balance — get your balance in a private DM',
   '/tip <npub or Lightning address> 100 [memo] — send 100 sats',
+  '/tip <npub or Lightning address> EUR 5.50 [memo] — send the equivalent in sats',
+  'Tips to an npub also send the recipient a private receipt.',
   '/tip <BOLT11 invoice> [memo] — pay the amount on the invoice',
   'In a group, mention the bot before /tip to choose which bot pays.',
   '/help — show these commands'
@@ -316,8 +318,8 @@ function tipAmount(value) {
 
 export function parseCommand(content, npub, pub) {
   if (typeof content !== 'string' || content.length > 9500) return null
-  const currency = currencyCommand(content, npub, pub)
-  if (currency !== null) return {name: 'price', currency}
+  const priceCurrency = currencyCommand(content, npub, pub)
+  if (priceCurrency !== null) return {name: 'price', currency: priceCurrency}
   const words = content.trim().split(/\s+/)
   const isBot = token => {
     const id = token?.replace(/^(?:@|nostr:)/i, '')
@@ -352,13 +354,28 @@ export function parseCommand(content, npub, pub) {
     /^ln(?:bc|tb|bcrt|tbs)[0-9a-z]+$/i.test(token) && token.length <= 8192
       ? token
       : null
-  const amount = invoice ? null : tipAmount(words.shift())
+  const currency =
+    !invoice && /^[a-z]{3}$/i.test(words[0] || '')
+      ? words.shift().toUpperCase()
+      : null
+  const tokenAmount = invoice ? '' : words.shift() || ''
+  const amount = !invoice && !currency ? tipAmount(tokenAmount) : null
+  const fiat =
+    currency &&
+    /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(tokenAmount) &&
+    tokenAmount.length <= 16 &&
+    Number(tokenAmount) > 0
+      ? {currency, amount: tokenAmount}
+      : null
   const memo = words.join(' ')
-  if ((!invoice && (!(recipient || address) || !amount)) || memo.length > 512)
+  if (
+    (!invoice && (!(recipient || address) || !(amount || fiat))) ||
+    memo.length > 512
+  )
     return {
       name,
       error:
-        'Usage: /tip <npub or Lightning address> 100 [memo], or /tip <BOLT11 invoice> [memo] (up to 512 characters).'
+        'Usage: /tip <npub or Lightning address> 100 [memo], /tip <npub or Lightning address> EUR 5.50 [memo], or /tip <BOLT11 invoice> [memo] (up to 512 characters).'
     }
-  return {name, recipient, address, invoice, amount, memo, addressed}
+  return {name, recipient, address, invoice, amount, fiat, memo, addressed}
 }

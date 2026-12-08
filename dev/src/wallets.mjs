@@ -29,6 +29,54 @@ function finish(host, entry, reply) {
   return reply
 }
 
+function tipAmountText(entry) {
+  if (!entry.fiat) return entry.amount + ' sats'
+  const {currency, amount} = entry.fiat
+  const fiat = currency === 'EUR' ? '€' + amount : amount + ' ' + currency
+  return entry.amount + ' sats (' + fiat + ')'
+}
+
+function confirmTip(host, bot, entry, notifySender) {
+  // Older pending tips recorded their Nostr recipient on the incoming invoice.
+  if (entry.recipient === undefined) {
+    const link = record(host, 'invoices', bot.id + ':' + entry.hash)
+    if (link?.command === entry.id && link.notify === false)
+      entry.recipient = link.recipient
+  }
+  if (entry.recipient) {
+    // Creating the receipt first is safe to repeat after an interrupted debit.
+    // The payment hash identifies one transfer, independently of relay events.
+    const id = bot.id + ':tip-receipt:' + entry.hash
+    if (!read(host, 'commands', id))
+      writeCommand(
+        host,
+        {
+          id,
+          sender: entry.sender,
+          recipient: entry.recipient,
+          amountText: tipAmountText(entry)
+        },
+        'tip-receipt'
+      )
+  }
+  entry.reply = 'Sent ' + tipAmountText(entry) + '.'
+  if (notifySender) entry.notice = entry.reply
+  writeCommand(host, entry, notifySender ? 'notify' : 'done')
+  return entry.reply
+}
+
+export function acknowledgeTipReceipt(host, id, eventId, url, relays) {
+  const row = read(host, 'commands', id)
+  if (row?.status !== 'tip-receipt') return
+  const entry = JSON.parse(row.value_json)
+  if (entry.gift?.id !== eventId) return
+  entry.acked ||= []
+  if (!entry.acked.includes(url)) entry.acked.push(url)
+  if (relays.every(relay => entry.acked.includes(relay))) {
+    writeCommand(host, {id}, 'done')
+  } else writeCommand(host, entry, 'tip-receipt', row.next_check)
+}
+
 function walletFor(host, bot, pubkey, encode) {
   const id = bot.id + ':' + pubkey
   const existing = read(host, 'wallets', id)
@@ -100,7 +148,30 @@ export function runWalletCommand(api, bot, source, cmd, origin, clock) {
     sender: source.pubkey,
     origins: [origin],
     amount: cmd.amount,
-    name: cmd.name
+    name: cmd.name,
+    recipient: cmd.recipient || null
+  }
+  if (cmd.fiat) {
+    const {currency, amount} = cmd.fiat
+    if (!api.listCurrencies().currencies.includes(currency))
+      return finish(host, entry, 'Unsupported currency: ' + currency + '.')
+    const perUnit = api.rate({currency}).rate
+    if (!Number.isFinite(perUnit) || perUnit <= 0)
+      return finish(
+        host,
+        entry,
+        'Exchange rate unavailable for ' + currency + '.'
+      )
+    // LNbits converts fiat to whole sats by rounding down.
+    const sats = Math.floor(Number(amount) * perUnit)
+    if (sats < 1 || !Number.isSafeInteger(sats * 1000))
+      return finish(
+        host,
+        entry,
+        'Choose an amount between 1 sat and the supported maximum.'
+      )
+    entry.fiat = {currency, amount, rate: perUnit}
+    entry.amount = sats
   }
   writeCommand(host, entry, 'processing', clock + 60)
   let decoded
@@ -216,8 +287,7 @@ export function runWalletCommand(api, bot, source, cmd, origin, clock) {
   // The host can report an existing pending payment or an uncertain backend
   // result as an error without a structured status. Reconcile from its hash.
   if (!result.ok) return entry.reply
-  if (result.success)
-    return finish(host, entry, 'Sent ' + entry.amount + ' sats.')
+  if (result.success) return confirmTip(host, bot, entry, false)
   if (result.pending) return entry.reply
   return finish(host, entry, 'The tip failed.')
 }
@@ -264,9 +334,15 @@ function nextDue(host, status, clock) {
   return row && row.next_check <= clock ? JSON.parse(row.value_json) : null
 }
 
-export function maintainPayments(host, bot, clock, notify) {
+export function maintainPayments(host, bot, clock, notify, sendReceipt) {
   // Rotate the starting status so a busy deposit queue cannot starve tip checks.
-  const statuses = ['notify', 'checking', 'awaiting', 'processing']
+  const statuses = [
+    'notify',
+    'checking',
+    'awaiting',
+    'processing',
+    'tip-receipt'
+  ]
   const start = Math.floor(clock / 60) % statuses.length
   let entry, stage
   for (let i = 0; i < statuses.length; i++) {
@@ -275,6 +351,19 @@ export function maintainPayments(host, bot, clock, notify) {
     if (entry) break
   }
   if (!entry) return
+  if (stage === 'tip-receipt') {
+    if (
+      isBanned(bot, entry.recipient) ||
+      (bot.relays.length && bot.relays.every(url => entry.acked?.includes(url)))
+    ) {
+      writeCommand(host, {id: entry.id}, 'done')
+      return
+    }
+    const checkpoint = delay => writeCommand(host, entry, stage, clock + delay)
+    checkpoint(60)
+    sendReceipt(entry, checkpoint)
+    return
+  }
   if (stage === 'processing') {
     entry.reply =
       'This command was interrupted before payment. Send a new command to try again.'
@@ -330,9 +419,8 @@ export function maintainPayments(host, bot, clock, notify) {
     writeCommand(host, entry, 'checking', nextCheck)
     return
   }
-  entry.reply = status.success
-    ? 'Sent ' + entry.amount + ' sats.'
-    : 'The tip failed.'
+  if (status.success) return confirmTip(host, bot, entry, true)
+  entry.reply = 'The tip failed.'
   entry.notice = entry.reply
   writeCommand(host, entry, 'notify')
 }

@@ -2,7 +2,7 @@
   "id": "tipgram",
   "name": "Tipgram",
   "short_description": "Lightning tips, invoices, balances and bitcoin prices in Nostr chats.",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "min_lnbits_version": "1.7.1",
   "extension_type": "wasm",
   "admin_only": true,

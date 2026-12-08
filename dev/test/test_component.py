@@ -716,6 +716,18 @@ async def test_wallet_commands_use_verified_authors_and_real_wallets(
     alice_npub = alice.public_key().to_bech32()
     assert alice_wallet.name == alice_npub[:10] + "..." + alice_npub[-5:]
 
+    await relay.call("check-payments")
+    receipt = relay.published(1059)[-1]
+    assert receipt == relay.published(1059, SECOND)[-1]
+    assert await dm_text(alice) == f"{npub} sent you 100 sats."
+    await relay.frame(["OK", receipt["id"], True, ""])
+    relay.now += 901  # The second relay missed the initial publication and retries.
+    await relay.call("maintain-profiles")
+    await relay.call("check-payments")
+    assert relay.published(1059, SECOND)[-2:] == [receipt, receipt]
+    assert relay.published(1059).count(receipt) == 1
+    await relay.frame(["OK", receipt["id"], True, ""], SECOND)
+
     await relay.frame(["EVENT", "rooms", post(alice, "/invoice 15")])
     bolt11 = relay.published(9)[-1]["content"]
     assert decode(bolt11).amount_msat == 15000
@@ -797,6 +809,46 @@ async def test_wallet_commands_use_verified_authors_and_real_wallets(
     )
     await relay.frame(["EVENT", "chat", rewrapped], SECOND)
     assert callback.await_count == 1
+
+    # Start a new DM containing a fiat tip after fetching Bob's signed name.
+    relay.now += 6 * 3600 + 901
+    await relay.call("maintain-profiles")
+    sub = next(
+        frame[1]
+        for dest, frame in reversed(relay.frames)
+        if dest == RELAY
+        and frame[0] == "REQ"
+        and frame[1].startswith("users-")
+        and any(pub(bob) in f.get("authors", []) for f in frame[2:])
+    )
+    await relay.frame(["EVENT", sub, signed(bob, 0, [], '{"name":"Bob"}', relay.now)])
+    fiat_tip = await gift(
+        bob,
+        target,
+        [["p", target.to_hex()]],
+        f"/tip {mention} eur 0.25 coffee",
+        relay.now,
+    )
+    balances = {w.id: w.balance for w in await get_wallets(account.id)}
+    rates_before = relay.rate_lookups
+    await relay.frame(["EVENT", "chat", fiat_tip])
+    assert await dm_text(bob) == "Sent 275 sats (€0.25)."
+    await relay.frame(["EVENT", "chat", fiat_tip], SECOND)
+    assert relay.rate_lookups == rates_before + 1
+    balances[sender.id] -= 275
+    balances[alice_wallet.id] += 275
+    assert {w.id: w.balance for w in await get_wallets(account.id)} == balances
+    await relay.call("check-payments")
+    fiat_receipt = relay.published(1059)[-1]
+    private = await unwrap(alice, fiat_receipt)
+    assert private.sender() == target
+    assert private.rumor().content() == "Bob sent you 275 sats (€0.25)."
+    assert json.loads(private.rumor().as_json())["tags"] == [["p", pub(alice)]]
+    assert relay.published(1059, SECOND)[-1] == fiat_receipt
+    for url in (RELAY, SECOND):
+        await relay.frame(["OK", fiat_receipt["id"], True, ""], url)
+    await relay.call("check-payments")
+    assert relay.published(1059).count(fiat_receipt) == 1
 
 
 @pytest.mark.anyio

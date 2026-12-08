@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tipgram</title>
+    <link rel="stylesheet" href="/ext-assets/tipgram/app.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>Tipgram</h1>
+          <p>Lightning tips and bitcoin prices for your Nostr chats.</p>
+        </div>
+        <span id="status" role="status">Connecting…</span>
+      </header>
+      <section aria-labelledby="identity">
+        <h2 id="identity">Bot identity</h2>
+        <p>
+          Send <code>/help</code> to see the available commands. Invite this
+          public key to a private group to use the same commands there.
+        </p>
+        <label for="npub">Public key</label>
+        <input id="npub" readonly spellcheck="false" />
+        <div class="actions">
+          <button type="button" id="copy-key" disabled>Copy bot nsec</button>
+          <button id="toggle" disabled>Start bot</button>
+          <span id="connections"></span>
+        </div>
+      </section>
+      <dialog id="manual-copy" aria-labelledby="copy-heading">
+        <h2 id="copy-heading">Copy your bot’s private key</h2>
+        <label for="manual-key">Select and copy this nsec</label>
+        <input id="manual-key" readonly spellcheck="false" autocomplete="off" />
+        <button type="button" id="hide-key">Done</button>
+      </dialog>
+      <section aria-labelledby="settings">
+        <h2 id="settings">Settings</h2>
+        <div>
+          <label for="relays">Relays</label>
+          <p id="relay-help">
+            One to three wss:// URLs, one per line. Include a relay used by each
+            group you want the bot to hear.
+          </p>
+          <textarea
+            id="relays"
+            rows="3"
+            required
+            spellcheck="false"
+            aria-describedby="relay-help"
+            placeholder="wss://relay.example.com"
+          ></textarea>
+          <label for="rooms">Public rooms</label>
+          <p id="room-help">
+            One room address per line, in the form 34550:owner-hex:room-name.
+          </p>
+          <textarea
+            id="rooms"
+            rows="2"
+            spellcheck="false"
+            aria-describedby="room-help"
+          ></textarea>
+          <label for="banned">Blocked users</label>
+          <p id="ban-help">
+            One npub per line. Blocked users cannot run commands or receive tips
+            through this bot.
+          </p>
+          <textarea
+            id="banned"
+            rows="3"
+            spellcheck="false"
+            aria-describedby="ban-help"
+          ></textarea>
+          <div class="actions">
+            <button type="button" id="save" disabled>Save settings</button>
+          </div>
+        </div>
+      </section>
+      <section id="groups-section" hidden>
+        <h2>Private groups</h2>
+        <ul id="groups"></ul>
+      </section>
+      <p id="notice" role="status" aria-live="polite"></p>
+    </main>
+    <script src="/ext-assets/tipgram/bridge.js"></script>
+    <script src="/ext-assets/tipgram/app.js"></script>
+  </body>
+</html>

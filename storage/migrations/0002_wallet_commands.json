@@ -1,0 +1,60 @@
+{
+  "operations": [
+    {
+      "op": "create_table",
+      "table": "wallets",
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "wallet_id",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "op": "create_table",
+      "table": "commands",
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "status",
+          "type": "string"
+        },
+        {
+          "name": "next_check",
+          "type": "integer"
+        },
+        {
+          "name": "value_json",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "op": "create_table",
+      "table": "invoices",
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "value_json",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "op": "create_index",
+      "table": "commands",
+      "name": "tipgram_command_status",
+      "field": "status"
+    }
+  ]
+}

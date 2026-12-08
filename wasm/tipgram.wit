@@ -1,0 +1,126 @@
+package lnbits:extension;
+
+interface host {
+  record page-request {
+    table: string, filters-json: string, search: string, search-fields: list<string>,
+    sort-by: string, descending: bool, limit: u32, offset: u32
+  }
+  record page { rows-json: string, total: u64 }
+  record read-request { table: string, id: string }
+  record row { data-json: option<string> }
+  record write-request { table: string, data-json: string }
+  record written { ok: bool }
+  record time { timestamp: u64 }
+  record open-request { url: string, name: option<string> }
+  record connection { connection-id: string }
+  record send-request { connection-id: string, text: string }
+  record sent-result { sent: bool }
+  record closed-result { closed: bool }
+  record invoice-request {
+    wallet-id: string, amount: f64, currency: string, memo: string,
+    tag: string, extra: list<tuple<string, string>>
+  }
+  record invoice-response { payment-hash: string, payment-request: string, checking-id: string }
+  record wallet-request { wallet-id: string }
+  record balance-response {
+    wallet-id: string, name: string, currency: option<string>, balance-msat: s64,
+    balance-sat: s64, withdrawable-msat: s64, withdrawable-sat: s64,
+    fee-reserve-msat: s64, fee-reserve-sat: s64, can-send-payments: bool
+  }
+  record pay-request {
+    wallet-id: string, payment-request: string, max-sat: option<u64>,
+    description: string, extra: list<tuple<string, string>>
+  }
+  record pay-response {
+    ok: bool, error: option<string>, checking-id: option<string>, payment-hash: option<string>,
+    status: option<string>, amount-msat: u64, fee-msat: u64, pending: bool, success: bool,
+    payment-request: option<string>
+  }
+  record lnurl-request {
+    wallet-id: string, lnurl: string, amount: f64, currency: string, comment: option<string>,
+    description: string, max-sat: option<u64>, extra: list<tuple<string, string>>, fetch-only: bool
+  }
+  record refresh-payment-request { wallet-id: string, checking-id: string }
+  record refresh-payment-response { checking-id: string, payment-hash: string, status: string, amount-msat: u64, fee-msat: u64, pending: bool, success: bool }
+  record create-wallet-request { name: option<string> }
+  create-wallet: func(request: create-wallet-request) -> wallet-request;
+  refresh-payment: func(request: refresh-payment-request) -> refresh-payment-response;
+  wallet-balance: func(request: wallet-request) -> balance-response;
+  create-invoice: func(request: invoice-request) -> invoice-response;
+  pay-invoice: func(request: pay-request) -> pay-response;
+  pay-lnurl: func(request: lnurl-request) -> pay-response;
+  now: func() -> time;
+  storage-get-paginated: func(request: page-request) -> page;
+  storage-get: func(request: read-request) -> row;
+  storage-delete: func(request: read-request) -> written;
+  storage-set: func(request: write-request) -> written;
+  websocket-open: func(request: open-request) -> connection;
+  websocket-send: func(request: send-request) -> sent-result;
+  websocket-close: func(request: connection) -> closed-result;
+}
+
+interface nostr {
+  record keys { private-key: string, public-key: string }
+  record secret { private-key: string }
+  record public-key-result { public-key: string }
+  record event { event-json: string }
+  record signed-input { event-json: string, private-key: string }
+  record gift-input { event-json: string, private-key: string, recipient: string }
+  record decrypt-input { ciphertext: string, private-key: string, public-key: string }
+  record plaintext-result { plaintext: string }
+  record verification { valid: bool }
+  record id-result { event-id: string }
+  record parts { prefix: string, value: string, relays: option<list<string>>, author: option<string>, kind: option<u32> }
+  record identifier { encoded: string }
+  record challenge { relay: string, challenge: string }
+  generate-keypair: func() -> keys;
+  get-public-key: func(request: secret) -> public-key-result;
+  verify-event: func(request: event) -> verification;
+  sign-event: func(request: signed-input) -> event;
+  event-id: func(request: event) -> id-result;
+  gift-wrap: func(request: gift-input) -> event;
+  nip44-decrypt: func(request: decrypt-input) -> plaintext-result;
+  encode-nip19: func(request: parts) -> identifier;
+  build-auth-event: func(request: challenge) -> event;
+}
+
+interface utils-currencies {
+  record code { currency: string }
+  record codes { currencies: list<string> }
+  record quote { rate: f64, price: f64 }
+  list-currencies: func() -> codes;
+  rate: func(request: code) -> quote;
+}
+
+interface utils-lightning {
+  record invoice { bolt11: string }
+  record valid-result { valid: bool, error: option<string> }
+  record decoded { valid: bool, payment-hash: option<string>, amount-msat: option<u64>, expiry: option<u64>, expires-at: option<u64>, memo: option<string> }
+  validate-invoice: func(request: invoice) -> valid-result;
+  decode-invoice: func(request: invoice) -> decoded;
+}
+
+interface scheduler {
+  record settings {
+    id: option<string>, handler: string, cron-expression: string, timezone: string,
+    payload-json: string, enabled: bool, scope: string
+  }
+  record job { schedule-json: string }
+  set-schedule: func(request: settings) -> job;
+}
+
+world tipgram {
+  import host;
+  import nostr;
+  import utils-currencies;
+  import scheduler;
+  import utils-lightning;
+  export export-bot-key: func(request-json: string) -> string;
+  export get-state: func(request-json: string) -> string;
+  export save-settings: func(request-json: string) -> string;
+  export set-running: func(request-json: string) -> string;
+  export set-group-subscription: func(request-json: string) -> string;
+  export invoice-paid: func(request-json: string) -> string;
+  export maintain: func(request-json: string) -> string;
+  export relay-event: func(request-json: string) -> string;
+}

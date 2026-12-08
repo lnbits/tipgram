@@ -1,0 +1,32 @@
+{
+  "operations": [
+    {
+      "op": "create_table",
+      "table": "bots",
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "value_json",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "op": "create_table",
+      "table": "messages",
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "value_json",
+          "type": "string"
+        }
+      ]
+    }
+  ]
+}

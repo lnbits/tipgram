@@ -1,0 +1,9 @@
+{
+  "repos": [
+    {
+      "id": "tipgram",
+      "organisation": "lnbits",
+      "repository": "tipgram"
+    }
+  ]
+}

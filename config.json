@@ -1,0 +1,149 @@
+{
+  "id": "tipgram",
+  "name": "Tipgram",
+  "short_description": "Lightning tips, invoices, balances and bitcoin prices in Nostr chats.",
+  "version": "0.2.1",
+  "min_lnbits_version": "1.7.1",
+  "extension_type": "wasm",
+  "admin_only": true,
+  "wasm": {
+    "module": "wasm/module.wasm",
+    "wit": "wasm/tipgram.wit",
+    "world": "tipgram",
+    "exports": [
+      {
+        "name": "get-state",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "export-bot-key",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "save-settings",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "set-running",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "set-group-subscription",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "maintain",
+        "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "relay-event",
+        "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "invoice-paid",
+        "visibility": "event",
+        "sync": true
+      }
+    ]
+  },
+  "ui_routes": [
+    {
+      "path": "/tipgram",
+      "entrypoint": "ui/index.html",
+      "auth": "user"
+    }
+  ],
+  "api_routes": [
+    {
+      "method": "GET",
+      "path": "/state",
+      "export": "get-state",
+      "auth": "user"
+    },
+    {
+      "method": "PUT",
+      "path": "/settings",
+      "export": "save-settings",
+      "auth": "user"
+    },
+    {
+      "method": "POST",
+      "path": "/running",
+      "export": "set-running",
+      "auth": "user"
+    },
+    {
+      "method": "PUT",
+      "path": "/group-subscription",
+      "export": "set-group-subscription",
+      "auth": "user"
+    },
+    {
+      "method": "POST",
+      "path": "/bot-key",
+      "export": "export-bot-key",
+      "auth": "user"
+    }
+  ],
+  "events": {
+    "onWebSocket": "relay-event",
+    "onInvoicePaid": "invoice-paid"
+  },
+  "permissions": [
+    {
+      "id": "ext.storage.read",
+      "description": "Read your bot identity, configuration and pending replies."
+    },
+    {
+      "id": "ext.storage.write",
+      "description": "Keep your bot identity, group tickets and delivery state in your private extension storage."
+    },
+    {
+      "id": "websocket.connect",
+      "description": "Connect to Nostr relays for chat and delivery of replies."
+    },
+    {
+      "id": "utils.basic",
+      "description": "Read supported currencies and their bitcoin prices from LNbits."
+    },
+    {
+      "id": "scheduler.user",
+      "description": "Reconnect relays and retry replies for your running bot.",
+      "policies": [
+        {
+          "handler": "maintain",
+          "cron_expression": "* * * * *",
+          "timezone": "UTC",
+          "max_jobs_per_user": 1
+        }
+      ]
+    },
+    {
+      "id": "wallet.create_and_spend",
+      "description": "Create a separate wallet for each Nostr user and grant background spending on it."
+    },
+    {
+      "id": "wallet.balance.read",
+      "description": "Read the requesting sender\u2019s Tipgram wallet balance."
+    },
+    {
+      "id": "wallet.create_invoice",
+      "description": "Create invoices for deposits and local tips."
+    },
+    {
+      "id": "wallet.pay_invoice_background",
+      "description": "Pay signed tip commands from the sender\u2019s linked wallet."
+    },
+    {
+      "id": "wallet.payments.refresh",
+      "description": "Reconcile outgoing tips after pending or interrupted payments."
+    }
+  ]
+}

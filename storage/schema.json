@@ -1,0 +1,73 @@
+{
+  "version": 2,
+  "tables": {
+    "bots": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "value_json",
+          "type": "string"
+        }
+      ]
+    },
+    "messages": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "value_json",
+          "type": "string"
+        }
+      ]
+    },
+    "wallets": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "wallet_id",
+          "type": "string"
+        }
+      ]
+    },
+    "commands": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "status",
+          "type": "string"
+        },
+        {
+          "name": "next_check",
+          "type": "integer"
+        },
+        {
+          "name": "value_json",
+          "type": "string"
+        }
+      ]
+    },
+    "invoices": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "value_json",
+          "type": "string"
+        }
+      ]
+    }
+  }
+}

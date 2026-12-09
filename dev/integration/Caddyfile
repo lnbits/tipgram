@@ -1,0 +1,8 @@
+relay.test {
+	log {
+		output file /relay-info/access.json
+		format json
+	}
+	tls internal
+	reverse_proxy relay:3334
+}

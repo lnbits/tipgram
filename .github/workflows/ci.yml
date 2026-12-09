@@ -94,6 +94,9 @@ jobs:
           unzip -q dist/tipgram.zip -d "$RUNNER_TEMP/tipgram-package"
           make check-host PYTHON="$LNBITS_CORE_PATH/.venv/bin/python"
 
+      - name: Test Tipgram messages with a Nostr relay
+        run: make check-relay
+
       - name: Checksum package
         working-directory: dist
         run: sha256sum tipgram.zip > SHA256SUMS

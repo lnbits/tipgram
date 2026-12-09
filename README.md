@@ -61,3 +61,8 @@ Run `make package` to create `dist/tipgram.zip` for installation. Git source arc
 
 See the [NIP-17 private messaging specification](https://github.com/nostr-protocol/nips/blob/master/17.md) for inbox discovery and gift wrapping.
 
+### One-relay integration test
+
+Run `make check-relay` with Docker Compose v2 and Python 3 installed. The first run builds the pinned LNbits revision and pulls the relay and TLS proxy images. The test starts a fresh LNbits instance with the packaged Tipgram extension, one Nostr relay, and a client on an isolated Docker network.
+
+The client sends `/price EUR` by NIP-17 DM, in a NIP-171 private group, and in a public room. It also sends a second DM after group authentication. It checks the bot signature, reply reference and EUR quote, and verifies that the bot used one WebSocket for all four messages. LNbits uses a fixed EUR price and trusts only the local test relay as a private WebSocket endpoint. The runner removes its containers and volumes on exit.

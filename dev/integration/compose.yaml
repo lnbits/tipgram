@@ -1,0 +1,73 @@
+x-core: &core
+  image: tipgram-test-core:0839d4c
+  build:
+    context: https://github.com/lnbits/lnbits.git#0839d4c2327a06edb6094714949f8a2d96615f6d
+  working_dir: /app
+
+services:
+  lnbits:
+    <<: *core
+    environment:
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      SSL_CERT_FILE: /relay-info/root.crt
+      LNBITS_DATA_FOLDER: /tmp/lnbits-data
+      LNBITS_EXTENSIONS_PATH: /tmp/lnbits-data
+      LNBITS_BACKEND_WALLET_CLASS: VoidWallet
+      LNBITS_EXTENSIONS_MANIFESTS: "[]"
+      LNBITS_WASM_EXTENSIONS_MANIFESTS: "[]"
+      WASM_RUNTIME_MAX_WEBSOCKETS_PER_USER: "1"
+    command: [/app/.venv/bin/python, /test/server.py]
+    volumes:
+      - .:/test:ro
+      - ../../dist/tipgram.zip:/package/tipgram.zip:ro
+      - relay-info:/relay-info:ro
+    depends_on:
+      tls: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/api/v1/health', timeout=2).close()"]
+      start_period: 90s
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  client:
+    <<: *core
+    command: [/app/.venv/bin/python, /test/client.py]
+    environment:
+      PYTHONPATH: /component
+      PYTHONDONTWRITEBYTECODE: "1"
+      SSL_CERT_FILE: /relay-info/root.crt
+    volumes:
+      - .:/test:ro
+      - ../test:/component:ro
+      - relay-info:/relay-info:ro
+    depends_on:
+      lnbits: {condition: service_healthy}
+
+  relay:
+    image: ghcr.io/nogringo/nostr-relay-khatru@sha256:5becbc32a59f91586f76c9ffd09b295f1a8b24f8cd241cb87b9c59f917c47583
+    environment:
+      RELAY_URLS: wss://relay.test
+
+  tls:
+    image: caddy:2-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
+    depends_on: [relay]
+    networks:
+      default:
+        aliases: [relay.test]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - relay-info:/relay-info
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /relay-info/root.crt || cp /data/caddy/pki/authorities/local/root.crt /relay-info/root.crt"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+networks:
+  default:
+    internal: true
+
+volumes:
+  relay-info:

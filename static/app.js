@@ -262,6 +262,12 @@
           block,
           blockNew,
           changeRelay,
+          resetRetry: url =>
+            perform(
+              () => call('/settings', 'PUT', {resetRetry: url}),
+              false,
+              'Retry reset to one minute.'
+            ),
           subscribe
         })
     }

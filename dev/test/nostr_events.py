@@ -37,18 +37,18 @@ def invitation(group, target, epoch, private_key, ts):
     return signed(ephemeral, 1059, [["p", peer]], encrypt(ephemeral, seal), ts), proof
 
 
-def member_tags(group, epoch, member, ts):
+def member_tags(group, epoch, member, ts, generation=0):
     ticket = signed(
         group,
         1014,
-        [["p", pub(member)], ["epoch", "0"]],
+        [["p", pub(member)], ["epoch", str(generation)]],
         epoch.secret_key().to_hex(),
         ts,
     )
     return [
         ["p", pub(epoch)],
         ["h", pub(group)],
-        ["epoch", "0"],
+        ["epoch", str(generation)],
         ["invited_at", str(ts)],
         ["invitation_proof", ticket["sig"]],
     ]

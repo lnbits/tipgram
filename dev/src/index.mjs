@@ -174,6 +174,7 @@ function readMessage(bot, queue, item) {
 }
 
 function state(bot) {
+  const retries = relayRetries(bot)
   return {
     npub: bot.npub,
     profile: bot.profile || emptyProfile,
@@ -183,7 +184,14 @@ function state(bot) {
     relayLimit: MAX_RELAYS,
     rooms: bot.rooms,
     banned: (bot.banned || []).map(encode),
-    connected: bot.relays.filter(url => bot.sockets[url]?.id),
+    connected: bot.relays.filter(
+      url => bot.sockets[url]?.id && (!retries[url]?.at || retries[url].group)
+    ),
+    nextRetry: Object.fromEntries(
+      Object.entries(retries)
+        .filter(([, retry]) => retry.at)
+        .map(([url, retry]) => [url, retry.at])
+    ),
     groups: Object.entries(bot.groups).map(([pubkey, group]) => ({
       pubkey,
       name: group.profile?.name || null,
@@ -387,6 +395,16 @@ function advertise(bot) {
 export function saveSettings(input) {
   const bot = readBot(true)
   const settings = JSON.parse(input)
+  if ('resetRetry' in settings) {
+    const url = relayUrl(settings.resetRetry)
+    if (!bot.relays.includes(url)) return fail('Choose a configured relay.')
+    const retries = relayRetries(bot)
+    if (retries[url]) {
+      retries[url] = {...retries[url], at: now() + 60, minutes: 0}
+      saveRetries(bot, retries)
+    }
+    return ok(state(bot))
+  }
   const {rooms = bot.rooms, banned, profile, nsec, relay} = settings
   let {relays = bot.relays} = settings
   // Apply single-row edits to the stored list, including edits from another tab.
@@ -525,9 +543,15 @@ function queueSocketClose(id) {
 }
 
 function retireSockets(bot, keepRelays) {
+  const retries = relayRetries(bot)
+  for (const url of Object.keys(retries)) {
+    if (!keepRelays.includes(url)) delete retries[url]
+  }
+  saveRetries(bot, retries)
   for (const [url, socket] of Object.entries(bot.sockets)) {
     if (keepRelays.includes(url)) continue
     if (socket.id) queueSocketClose(socket.id)
+    if (socket.reader?.id) queueSocketClose(socket.reader.id)
     delete bot.sockets[url]
   }
 }
@@ -546,7 +570,7 @@ function closeRetiredSockets(bot) {
     searchFields: [],
     sortBy: 'id',
     descending: false,
-    limit: MAX_RELAYS,
+    limit: MAX_RELAYS * 2,
     offset: 0
   })
   for (const {id} of JSON.parse(page.rowsJson)) {
@@ -694,9 +718,22 @@ function saveRelaySession(bot, url, session) {
 }
 
 function forgetSocket(bot, url) {
+  const reader = bot.sockets[url]?.reader
+  if (reader) retireGroupReader(bot, url)
   const id = bot.sockets[url]?.id
   if (id) host.storageDelete({table: 'relay_sessions', id})
   delete bot.sockets[url]
+}
+
+function retireGroupReader(bot, url) {
+  const socket = bot.sockets[url]
+  if (socket.reader.id) queueSocketClose(socket.reader.id)
+  delete socket.reader
+  const retries = relayRetries(bot)
+  if (retries[url]?.group) {
+    delete retries[url]
+    saveRetries(bot, retries)
+  }
 }
 
 function syncGroups(bot, url) {
@@ -706,6 +743,10 @@ function syncGroups(bot, url) {
   const wanted = new Set(groups.map(([, group]) => group.key))
   const session = readRelaySession(bot, url)
   const subscriptions = session.groups
+  if (socket.reader && !wanted.has(socket.reader.key)) {
+    retireGroupReader(bot, url)
+    save(bot)
+  }
   let changed = false
   for (const key of Object.keys(subscriptions)) {
     if (wanted.has(key)) continue
@@ -714,9 +755,21 @@ function syncGroups(bot, url) {
     delete session.authKeys[key]
     changed = true
   }
+  if (!socket.reader) {
+    const key = [...wanted].find(key => session.authKeys[key] === 'separate')
+    if (key) {
+      socket.reader = {key}
+      save(bot)
+    }
+  }
   const since = now() - 3 * 86400
   for (const key of wanted) {
-    if (subscriptions[key]) continue
+    if (
+      subscriptions[key] ||
+      session.authKeys[key] === 'separate' ||
+      socket.reader?.key === key
+    )
+      continue
     subscribeGroup(socket, key, since)
     subscriptions[key] = true
     changed = true
@@ -744,7 +797,10 @@ function authenticateNext(bot, url) {
   const session = readRelaySession(bot, url)
   if (!session.challenge) return
   const auth = session.authKeys
-  const keys = [bot.pub, ...Object.keys(session.groups)]
+  const keys = [
+    bot.pub,
+    ...Object.keys(session.groups).filter(key => key !== socket.reader?.key)
+  ]
   const clock = now()
   const key =
     keys.find(key => !auth[key]) ||
@@ -755,16 +811,15 @@ function authenticateNext(bot, url) {
       ? bot.secret
       : activeGroups(bot).find(([, group]) => group.key === key)?.[1].secret
   if (!secret) return
-  const unsigned = crypto.buildAuthEvent({
-    relay: url,
-    challenge: session.challenge
-  }).eventJson
-  const event = JSON.parse(
-    crypto.signEvent({eventJson: unsigned, privateKey: secret}).eventJson
-  )
+  const event = relayAuth(url, session.challenge, secret)
   auth[key] = {id: event.id, retryAt: clock + 60}
   saveRelaySession(bot, url, session)
   send(socket, ['AUTH', event])
+}
+
+function relayAuth(url, challenge, secret) {
+  const {eventJson} = crypto.buildAuthEvent({relay: url, challenge})
+  return JSON.parse(crypto.signEvent({eventJson, privateKey: secret}).eventJson)
 }
 
 function handleAuthResult(bot, url, id, accepted, reason) {
@@ -794,6 +849,23 @@ function handleAuthResult(bot, url, id, accepted, reason) {
   if (!accepted) {
     const identity = key === bot.pub ? 'bot' : 'group'
     logRelayFailure(url, identity + ' authentication rejected', reason)
+    if (
+      key !== bot.pub &&
+      session.authKeys[bot.pub] === true &&
+      typeof reason === 'string' &&
+      /^(?:error:\s*)?already authenticated[.!]?$/i.test(
+        reason.split(/[\r\n]/, 1)[0].trim()
+      )
+    ) {
+      session.authKeys[key] = 'separate'
+      session.groups[key] = false
+      saveRelaySession(bot, url, session)
+      if (!socket.reader) {
+        socket.reader = {key}
+        save(bot)
+      }
+      send(socket, ['CLOSE', key])
+    }
   }
   authenticateNext(bot, url)
   if (accepted) save(bot)
@@ -846,7 +918,8 @@ function maintainStopped(bot) {
   const url = pending[(bot.metaCursor || 0) % pending.length]
   bot.metaCursor = (bot.metaCursor || 0) + 1
   save(bot)
-  const id = host.websocketOpen({url, name: url}).connectionId
+  const id = openRelaySocket(bot, url)
+  if (!id) return
   if (id !== bot.sockets[url]?.id) {
     forgetSocket(bot, url)
     bot.sockets[url] = {id}
@@ -878,10 +951,20 @@ function deliver(bot, url, entries = bot.outgoing) {
     socket.nextDelivery = (start + batch.length) % pending.length
     save(bot)
   }
-  for (const item of batch) publishCached(bot, socket, item)
+  for (const item of batch) publishCached(bot, url, item)
 }
 
-function publishCached(bot, socket, item) {
+function deliverySocket(bot, url, item) {
+  const socket = bot.sockets[url]
+  const reader = socket?.reader
+  if (reader && item.group && bot.groups[item.group]?.key === reader.key)
+    return reader.authenticated ? reader : null
+  return socket
+}
+
+function publishCached(bot, url, item) {
+  const socket = deliverySocket(bot, url, item)
+  if (!socket?.id) return
   if (item.recipient && isBanned(bot, item.recipient)) return
   const event = readMessage(bot, 'outgoing', item)
   if (event) send(socket, ['EVENT', event])
@@ -920,14 +1003,64 @@ function logRecovery(step) {
   host.log({level: 'debug', message: 'Relay recovery ' + step})
 }
 
-function connectRelay(bot, url) {
+function relayRetries(bot) {
+  const data = host.storageGet({
+    table: 'relay_sessions',
+    id: 'retry:' + bot.id
+  }).dataJson
+  return data ? JSON.parse(JSON.parse(data).value_json) : {}
+}
+
+function saveRetries(bot, retries) {
+  const id = 'retry:' + bot.id
+  if (Object.keys(retries).length)
+    host.storageSet({
+      table: 'relay_sessions',
+      dataJson: json({id, value_json: json(retries)})
+    })
+  else host.storageDelete({table: 'relay_sessions', id})
+}
+
+// Host errors trap the invocation. Save the retry time before attempting I/O.
+function openRelaySocket(bot, url, group = false, scheduledAt) {
+  const retries = relayRetries(bot)
+  const last = retries[url]
+  const clock = now()
+  const checkingPrimary = !group && last?.group && bot.sockets[url]?.reader
+  if (last?.at > clock && !checkingPrimary) return null
+  const minutes = Math.min(10, (last?.group === group ? last.minutes : 0) + 1)
+  // A cron run may start a few seconds late. Base its next check on the
+  // scheduled minute so small timing changes don't skip an extra tick.
+  const start =
+    Number.isSafeInteger(scheduledAt) &&
+    scheduledAt <= clock &&
+    clock - scheduledAt < 60
+      ? scheduledAt
+      : clock
+  retries[url] = {at: start + minutes * 60, minutes, group}
+  saveRetries(bot, retries)
+  const name = group ? 'group:' + bot.sockets[url].id : url
+  logRecovery((group ? 'open group relay=' : 'open relay=') + url.split('/')[2])
+  const {connectionId} = host.websocketOpen({url, name})
+  // Checking the primary must preserve a pending retry for the group socket.
+  if (checkingPrimary && connectionId === bot.sockets[url].id)
+    retries[url] = last
+  // An immediate protocol refusal after a successful handshake is still a
+  // consecutive rate limit. A healthy subsequent check clears this history.
+  else if (!group && last?.limited && last.at) retries[url] = {...last, at: 0}
+  else delete retries[url]
+  saveRetries(bot, retries)
+  return connectionId
+}
+
+function connectRelay(bot, url, scheduledAt) {
   const relay = url.split('/')[2]
   logRecovery('prepare relay=' + relay)
   for (const active of Object.keys(bot.sockets)) {
     if (!bot.relays.includes(active)) closeSocket(bot, active)
   }
-  logRecovery('open relay=' + relay)
-  const id = host.websocketOpen({url, name: url}).connectionId
+  const id = openRelaySocket(bot, url, false, scheduledAt)
+  if (!id) return
   let socket = bot.sockets[url]
   if (id !== socket?.id) {
     forgetSocket(bot, url)
@@ -944,6 +1077,15 @@ function connectRelay(bot, url) {
     'sync groups relay=' + relay + ' groups=' + Object.keys(bot.groups).length
   )
   syncGroups(bot, url)
+  const reader = socket.reader
+  if (reader) {
+    const readerId = openRelaySocket(bot, url, true, scheduledAt)
+    if (readerId && readerId !== reader.id) {
+      socket.reader = {key: reader.key, id: readerId}
+      save(bot)
+      subscribeGroup(socket.reader, reader.key)
+    }
+  }
 }
 
 function prune(bot, clock) {
@@ -971,9 +1113,9 @@ export function maintain(input) {
   if (bot?.running) {
     logRecovery('close retired sockets')
     closeRetiredSockets(bot)
-    const {data, scheduleId} = JSON.parse(input)
+    const {data, scheduleId, scheduledAt} = JSON.parse(input)
     const relay = data?.relay
-    if (bot.relays.includes(relay)) connectRelay(bot, relay)
+    if (bot.relays.includes(relay)) connectRelay(bot, relay, scheduledAt)
     else if (
       !relay &&
       scheduleId === 'tipgram-' + bot.id &&
@@ -985,7 +1127,7 @@ export function maintain(input) {
       const index = (bot.cursor || 0) % bot.relays.length
       bot.cursor = index + 1
       save(bot)
-      connectRelay(bot, bot.relays[index])
+      connectRelay(bot, bot.relays[index], scheduledAt)
     }
   }
   return ok({})
@@ -1001,7 +1143,7 @@ export function retryMessages() {
         url =>
           item.expires > clock &&
           item.delivery[url] === false &&
-          bot.sockets[url]?.id &&
+          deliverySocket(bot, url, item)?.id &&
           !(item.retries?.[url]?.after > clock)
       )
       .map(url => ({item, url}))
@@ -1017,7 +1159,7 @@ export function retryMessages() {
     bot.retryIncoming = true
     bot.retryCursor = i + 1
     save(bot)
-    publishCached(bot, bot.sockets[url], item)
+    publishCached(bot, url, item)
     return ok({})
   }
   if (bot.retryIncoming) {
@@ -1405,22 +1547,107 @@ function handleEvent(bot, url, event, recipient) {
   }
 }
 
+function groupReaderFrame(bot, url, reader, frame) {
+  const group = activeGroups(bot).find(
+    ([, group]) => group.key === reader.key
+  )?.[1]
+  if (!group || !bot.running) return
+  const [type, sub, value, reason] = frame
+  if (
+    type === 'AUTH' &&
+    typeof sub === 'string' &&
+    sub.length &&
+    sub.length <= 512 &&
+    sub !== reader.challenge
+  ) {
+    const event = relayAuth(url, sub, group.secret)
+    Object.assign(reader, {
+      challenge: sub,
+      authId: event.id,
+      authenticated: false
+    })
+    save(bot)
+    send(reader, ['AUTH', event])
+  } else if (type === 'OK' && reader.authId && sub === reader.authId) {
+    delete reader.authId
+    reader.authenticated = value === true
+    save(bot)
+    if (reader.authenticated) subscribeGroup(reader, reader.key)
+    else logRelayFailure(url, 'group authentication rejected', reason)
+  } else if (type === 'CLOSED' && sub === reader.key) {
+    logRelayFailure(url, 'private group subscription closed', value)
+  } else if (reader.authenticated) {
+    if (type === 'EVENT' && sub === reader.key && value?.kind === 1059)
+      handleEvent(bot, url, value, reader.key)
+    if (
+      type === 'OK' &&
+      hexKey.test(sub) &&
+      typeof value === 'boolean' &&
+      bot.outgoing.some(
+        item =>
+          item.id === sub &&
+          item.group &&
+          bot.groups[item.group]?.key === reader.key
+      )
+    )
+      handlePublication(bot, url, sub, value, reason)
+  }
+}
+
+function rateLimited(reason) {
+  return (
+    typeof reason === 'string' &&
+    /rate[- ]limit(?:ed)?\b|too many requests/i.test(reason)
+  )
+}
+
+function pauseRelay(bot, url, reason, closedId) {
+  const retries = relayRetries(bot)
+  const minutes = Math.min(10, (retries[url]?.minutes || 0) + 1)
+  retries[url] = {
+    minutes,
+    at: now() + minutes * 60,
+    group: false,
+    limited: true
+  }
+  saveRetries(bot, retries)
+  logRelayFailure(url, 'rate limited', reason)
+  const socket = bot.sockets[url]
+  if (socket.id !== closedId) queueSocketClose(socket.id)
+  else host.storageDelete({table: 'relay_sessions', id: closedId})
+  if (socket.reader?.id && socket.reader.id !== closedId)
+    queueSocketClose(socket.reader.id)
+  delete bot.sockets[url]
+  save(bot)
+  closeRetiredSockets(bot)
+}
+
 export function relayEvent(input) {
   const message = JSON.parse(input)
   const bot = readBot()
-  if (!bot) return ok({})
+  if (!bot || typeof message.connectionId !== 'string') return ok({})
   const url = Object.keys(bot.sockets).find(
-    url => bot.sockets[url].id === message.connectionId
+    url =>
+      bot.sockets[url].id === message.connectionId ||
+      bot.sockets[url].reader?.id === message.connectionId
   )
   if (!url) return ok({})
+  const socket = bot.sockets[url]
+  const reader = socket.reader
+  const isReader = reader?.id === message.connectionId
   if (message.type === 'closed') {
+    if (rateLimited(message.reason)) {
+      pauseRelay(bot, url, message.reason, message.connectionId)
+      return ok({})
+    }
     if (Number.isInteger(message.code) && ![1000, 1001].includes(message.code))
       logRelayFailure(
         url,
         'connection closed (' + message.code + ')',
         message.reason
       )
-    forgetSocket(bot, url)
+    if (isReader) socket.reader = {key: reader.key}
+    else forgetSocket(bot, url)
     save(bot)
     return ok({})
   }
@@ -1437,7 +1664,22 @@ export function relayEvent(input) {
     return ok({})
   }
   if (!Array.isArray(frame)) return ok({})
-  const socket = bot.sockets[url]
+  const refusal =
+    frame[0] === 'OK' && frame[2] === false
+      ? frame[3]
+      : frame[0] === 'CLOSED'
+        ? frame[2]
+        : frame[0] === 'NOTICE'
+          ? frame[1]
+          : ''
+  if (rateLimited(refusal)) {
+    pauseRelay(bot, url, refusal)
+    return ok({})
+  }
+  if (isReader) {
+    groupReaderFrame(bot, url, reader, frame)
+    return ok({})
+  }
   const session = readRelaySession(bot, url)
   if (frame[0] === 'CLOSED') {
     const sub = frame[1]
@@ -1487,6 +1729,8 @@ export function relayEvent(input) {
     else if (
       hexKey.test(sub) &&
       session.groups[sub] !== undefined &&
+      session.authKeys[sub] !== 'separate' &&
+      reader?.key !== sub &&
       value?.kind === 1059
     )
       handleEvent(bot, url, value, sub)
@@ -1519,28 +1763,30 @@ export function relayEvent(input) {
   }
   if (type === 'OK' && hexKey.test(sub) && typeof value === 'boolean') {
     if (handleAuthResult(bot, url, sub, value, frame[3])) return ok({})
-    if (
-      !value &&
-      (sub === bot.advertisement?.id ||
-        sub === bot.profileEvent?.id ||
-        bot.outgoing.some(item => item.id === sub))
-    )
-      logRelayFailure(url, 'event publication rejected', frame[3])
-    if (value) {
-      const item = bot.outgoing.find(
-        item =>
-          item.id === frame[1] &&
-          url in item.delivery &&
-          item.delivery[url] !== true
-      )
-      if (item) {
-        if (item.receipt)
-          acknowledgeTipReceipt(host, item.receipt, frame[1], url, bot.relays)
-        item.delivery[url] = true
-        if (item.retries) delete item.retries[url]
-        save(bot)
-      }
-    }
+    handlePublication(bot, url, sub, value, frame[3])
   }
   return ok({})
+}
+
+function handlePublication(bot, url, sub, value, reason) {
+  if (
+    !value &&
+    (sub === bot.advertisement?.id ||
+      sub === bot.profileEvent?.id ||
+      bot.outgoing.some(item => item.id === sub))
+  )
+    logRelayFailure(url, 'event publication rejected', reason)
+  if (value) {
+    const item = bot.outgoing.find(
+      item =>
+        item.id === sub && url in item.delivery && item.delivery[url] !== true
+    )
+    if (item) {
+      if (item.receipt)
+        acknowledgeTipReceipt(host, item.receipt, sub, url, bot.relays)
+      item.delivery[url] = true
+      if (item.retries) delete item.retries[url]
+      save(bot)
+    }
+  }
 }

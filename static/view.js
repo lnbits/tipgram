@@ -289,7 +289,7 @@ window.tipgramView = (() => {
             'thead',
             h(
               'tr',
-              ['Relay URL', 'Status', 'Action'].map(name =>
+              ['Relay URL', 'Status', 'Next retry', 'Actions'].map(name =>
                 h('th', {scope: 'col', class: 'text-left'}, name)
               )
             )
@@ -302,19 +302,35 @@ window.tipgramView = (() => {
                     h('td', url),
                     h(
                       'td',
-                      connected.includes(url) ? 'Connected' : 'Disconnected'
+                      connected.includes(url)
+                        ? bot.nextRetry?.[url]
+                          ? 'Connected (group waiting)'
+                          : 'Connected'
+                        : 'Disconnected'
                     ),
                     h(
                       'td',
+                      bot.nextRetry?.[url]
+                        ? new Date(
+                            bot.nextRetry[url] * 1000
+                          ).toLocaleTimeString()
+                        : '—'
+                    ),
+                    h('td', [
+                      button('Reset', () => a.resetRetry(url), {
+                        dense: true,
+                        disable: s.busy || !bot.nextRetry?.[url],
+                        'aria-label': 'Reset retry for ' + url
+                      }),
                       button('Remove', () => a.changeRelay(url, false), {
                         dense: true,
                         disable: s.busy,
                         'aria-label': 'Remove ' + url
                       })
-                    )
+                    ])
                   ])
                 )
-              : h('tr', h('td', {colspan: 3}, 'No relays configured.'))
+              : h('tr', h('td', {colspan: 4}, 'No relays configured.'))
           )
         ]
       ),

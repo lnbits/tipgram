@@ -36,6 +36,7 @@ class RelayHarness:
         self.job_rows = {}
         self.open_attempts = []
         self.unavailable = set()
+        self.socket_limit = None
         self.logs = []
         self.user = uuid4().hex
         self.limits = {
@@ -62,6 +63,12 @@ class RelayHarness:
                 self.open_attempts.append(req.url)
                 if req.url in self.unavailable:
                     raise ValueError(f"Cannot open WebSocket {req.url}: connection refused")
+                if (
+                    self.socket_limit
+                    and len(self.sockets) >= self.socket_limit
+                    and req.name not in self.sockets
+                ):
+                    raise ValueError("Outbound WebSocket connection limit reached")
                 if self.server:
                     assert req.url == self.server.url
                 socket = self.sockets.setdefault(req.name, uuid4().hex)
@@ -432,10 +439,34 @@ async def test_price_conversations(relay):
         + " group authentication rejected: error: already authenticated [redacted]",
     ) in relay.logs
     healthy_socket = relay.sockets[RELAY]
+    relay.socket_limit = 1
+    with pytest.raises(ValueError, match="connection limit reached"):
+        await relay.maintain()
+    state = await relay.call("get-state")
+    assert state["nextRetry"][RELAY] == relay.now + 60
+    assert state["connected"] == [RELAY]
+    assert relay.sockets == {RELAY: healthy_socket}
+    relay.socket_limit = 2
     relay.now += 61
     await relay.maintain()
-    assert relay.sockets == {RELAY: healthy_socket}
-    assert relay.frames[-1][1][1]["pubkey"] == new_sub
+    assert relay.sockets[RELAY] == healthy_socket
+    (reader,) = set(relay.sockets) - {RELAY}
+    await relay.frame(["AUTH", "group socket challenge"], reader)
+    auth = relay.frames[-1][1][1]
+    assert auth["pubkey"] == new_sub
+    assert ["challenge", "group socket challenge"] in auth["tags"]
+    assert ["relay", RELAY] in auth["tags"]
+    assert sdk.Event.from_json(json.dumps(auth)).verify()
+    await relay.frame(["OK", auth["id"], True, ""], reader)
+    assert relay.frames[-1][0] == reader and relay.frames[-1][1][:2] == ["REQ", new_sub]
+    tags = member_tags(group, new_epoch, alice, relay.now, generation=1)
+    command = await gift(alice, new_epoch.public_key(), tags, "/price EUR", relay.now)
+    await relay.frame(["EVENT", new_sub, command], RELAY)
+    assert not relay.published(1059, reader)
+    await relay.frame(["EVENT", new_sub, command], reader)
+    (reply,) = relay.published(1059, reader)
+    assert (await unwrap(new_epoch, reply)).rumor().content().endswith(" EUR")
+    await relay.frame(["OK", reply["id"], True, ""], reader)
     paused = await relay.call(
         "set-group-subscription", {"pubkey": pub(group), "subscribed": False}
     )
@@ -523,6 +554,50 @@ async def test_sixteen_relay_limit(relay):
     await relay.call("save-settings", {"relay": {"url": extra, "enabled": True}})
     await relay.maintain(extra)
     assert set(relay.sockets) == set(relay.relay_jobs()) == {*urls[:-1], extra}
+
+
+@pytest.mark.anyio
+async def test_relay_retry_delay_reset_and_rate_limit(relay):
+    await relay.call("save-settings", {"relays": [RELAY, SECOND]})
+    await relay.call("set-running", {"running": True})
+    relay.unavailable.add(SECOND)
+    for attempt in range(1, 12):
+        delay = min(attempt, 10)
+        with pytest.raises(ValueError, match="connection refused"):
+            await relay.maintain(SECOND)
+        retry_at = relay.now + delay * 60
+        state = await relay.call("get-state")
+        assert state["nextRetry"] == {SECOND: retry_at}
+        assert state["connected"] == [RELAY]
+        relay.now += 60 if attempt == 11 else delay * 60 - 1
+        relay.open_attempts.clear()
+        await relay.maintain(SECOND)
+        await relay.maintain(RELAY)
+        assert relay.open_attempts == [RELAY]
+        if attempt < 11:
+            relay.now = retry_at
+
+    reset = await relay.call("save-settings", {"resetRetry": SECOND})
+    assert reset["nextRetry"] == {SECOND: relay.now + 60}
+    await relay.maintain(SECOND)
+    assert relay.open_attempts == [RELAY]
+    relay.now += 60
+    relay.unavailable.clear()
+    await relay.maintain(SECOND)
+    assert (await relay.call("get-state"))["nextRetry"] == {}
+    refusals = [
+        ["NOTICE", "rate-limited: slow down"],
+        ["OK", "f" * 64, False, "rate-limited: wait"],
+    ]
+    for delay, refusal in enumerate(refusals, 1):
+        await relay.frame(refusal, SECOND)
+        assert set(relay.sockets) == {RELAY}
+        state = await relay.call("get-state")
+        assert state["nextRetry"][SECOND] == relay.now + delay * 60
+        relay.now += delay * 60
+        await relay.maintain(SECOND)
+    await relay.call("set-running", {"running": False})
+    assert (await relay.call("get-state"))["nextRetry"] == {}
 
 
 @pytest.mark.anyio

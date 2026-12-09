@@ -13,7 +13,7 @@ services:
       SSL_CERT_FILE: /relay-info/root.crt
       LNBITS_DATA_FOLDER: /tmp/lnbits-data
       LNBITS_EXTENSIONS_PATH: /tmp/lnbits-data
-      LNBITS_BACKEND_WALLET_CLASS: VoidWallet
+      LNBITS_BACKEND_WALLET_CLASS: FakeWallet
       LNBITS_EXTENSIONS_MANIFESTS: "[]"
       LNBITS_WASM_EXTENSIONS_MANIFESTS: "[]"
       WASM_RUNTIME_MAX_WEBSOCKETS_PER_USER: "1"
@@ -21,6 +21,7 @@ services:
     volumes:
       - .:/test:ro
       - ../../dist/tipgram.zip:/package/tipgram.zip:ro
+      - lnbits-data:/tmp/lnbits-data
       - relay-info:/relay-info:ro
     depends_on:
       tls: {condition: service_healthy}
@@ -33,7 +34,7 @@ services:
 
   client:
     <<: *core
-    command: [/app/.venv/bin/python, /test/client.py]
+    command: [/app/.venv/bin/python, /test/scenarios.py]
     environment:
       PYTHONPATH: /component
       PYTHONDONTWRITEBYTECODE: "1"
@@ -41,6 +42,7 @@ services:
     volumes:
       - .:/test:ro
       - ../test:/component:ro
+      - client-state:/client-state
       - relay-info:/relay-info:ro
     depends_on:
       lnbits: {condition: service_healthy}
@@ -50,9 +52,19 @@ services:
     environment:
       RELAY_URLS: wss://relay.test
 
+  policy:
+    <<: *core
+    working_dir: /test
+    command: [/app/.venv/bin/python, -m, uvicorn, relay_policy:app, --host, 0.0.0.0, --port, "8080", --no-access-log]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - .:/test:ro
+    depends_on: [relay]
+
   tls:
     image: caddy:2-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
-    depends_on: [relay]
+    depends_on: [policy]
     networks:
       default:
         aliases: [relay.test]
@@ -70,4 +82,6 @@ networks:
     internal: true
 
 volumes:
+  client-state:
+  lnbits-data:
   relay-info:

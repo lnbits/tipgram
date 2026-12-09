@@ -9,6 +9,7 @@ from zipfile import ZipFile
 
 import uvicorn
 
+from lnbits.core.crud.extensions import get_installed_extension
 from lnbits.core.helpers import migrate_databases
 from lnbits.core.models.extensions import (
     ExtensionConfig,
@@ -49,17 +50,19 @@ async def main():
         meta=ExtensionMeta(installed_release=release),
     )
     await migrate_databases()
-    shutil.copyfile(archive, extension.zip_path)
-    await install_extension(
-        extension,
-        skip_download=True,
-        granted_permissions=config.permissions,
-        allow_admin_policy_overrides=True,
-    )
+    if not await get_installed_extension("tipgram"):
+        shutil.copyfile(archive, extension.zip_path)
+        await install_extension(
+            extension,
+            skip_download=True,
+            granted_permissions=config.permissions,
+            allow_admin_policy_overrides=True,
+        )
 
     # Use LNbits' trusted-endpoint path and its normal certificate checks.
     outbound_websockets.safe_websocket = test_relay_socket
     cache.set("btc-price-EUR", 92345.67, expiry=3600)
+    cache.set("btc-price-USD", 100000, expiry=3600)  # LNbits wallet accounting
     await uvicorn.Server(
         uvicorn.Config("lnbits.__main__:app", host="0.0.0.0", port=5000)
     ).serve()

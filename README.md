@@ -65,4 +65,12 @@ See the [NIP-17 private messaging specification](https://github.com/nostr-protoc
 
 Run `make check-relay` with Docker Compose v2 and Python 3 installed. The first run builds the pinned LNbits revision and pulls the relay and TLS proxy images. The test starts a fresh LNbits instance with the packaged Tipgram extension, one Nostr relay, and a client on an isolated Docker network.
 
-The client sends `/price EUR` by NIP-17 DM, in a NIP-171 private group, and in a public room. It also sends a second DM after group authentication. It checks the bot signature, reply reference and EUR quote, and verifies that the bot used one WebSocket for all four messages. LNbits uses a fixed EUR price and trusts only the local test relay as a private WebSocket endpoint. The runner removes its containers and volumes on exit.
+The client checks the following using signed Nostr messages and the packaged bot.
+
+- A DM, private group and public room all receive a price reply over one bot WebSocket. A DM still works after the group authenticates.
+- A rewrapped copy of the same tip produces one debit, one credit and one encrypted receipt to the recipient. The client checks both FakeWallet balances and payment histories. Blocked users cannot send or receive tips.
+- A balance request in either kind of group gets a private reply. The client also checks the group history for a balance disclosure.
+- A private group rejects an invalid membership proof, stops replying while unsubscribed, resumes on subscription and switches to the new epoch key when the group rotates.
+- A rate-limit notice makes the bot wait until its retry time and reconnect on its scheduled check. A DM published during the outage gets its reply after reconnection. After a real LNbits restart, the bot keeps its identity and group membership. If the relay refuses a second identity on the same connection, group replies and DMs work on separate connections.
+
+A test proxy forwards messages to the same Khatru relay and can enforce the single-identity rule or issue a rate-limit notice. LNbits uses a fixed EUR price and disposable test funds. The runner removes its containers and volumes on exit.

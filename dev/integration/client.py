@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-import httpx
 import nostr_sdk as sdk
 from websockets.asyncio.client import connect
 
@@ -170,65 +169,55 @@ async def check_connections():
             await asyncio.sleep(0.1)
 
 
-async def main():
-    alice, group, epoch = (sdk.Keys.generate() for _ in range(3))
-    room = f"34550:{pub(alice)}:prices"
-    async with httpx.AsyncClient(
-        base_url="http://lnbits:5000", timeout=60, trust_env=False
-    ) as api:
-        bot = await configure(api, room)
-        async with connect(RELAY, proxy=None, open_timeout=10) as ws:
-            async with asyncio.timeout(15):
-                _, challenge = await wait_for(ws, "AUTH")
-                await authenticate(ws, challenge, alice)
-            dm_tags = [["p", bot.to_hex()]]
-            await private_command(ws, "NIP-17 DM", alice, bot, bot, alice, dm_tags)
+async def shared_socket_scenarios(api, alice, group, epoch, room):
+    bot = await configure(api, room)
+    async with connect(RELAY, proxy=None, open_timeout=10) as ws:
+        async with asyncio.timeout(15):
+            _, challenge = await wait_for(ws, "AUTH")
+            await authenticate(ws, challenge, alice)
+        dm_tags = [["p", bot.to_hex()]]
+        await private_command(ws, "NIP-17 DM", alice, bot, bot, alice, dm_tags)
 
-            ts = int(time.time())
-            ticket, bot_proof = invitation(
-                group, bot, 0, epoch.secret_key().to_hex(), ts
-            )
-            async with asyncio.timeout(30):
-                await send(ws, "EVENT", ticket)
-                await wait_for(ws, "OK", ticket["id"])
-                while True:
-                    state = await bot_api(api, "GET", "state")
-                    if any(
-                        g["pubkey"] == pub(group) and g["subscribed"]
-                        for g in state["groups"]
-                    ):
-                        break
-                    await asyncio.sleep(0.25)
-                await authenticate(ws, challenge, epoch)
+        ts = int(time.time())
+        ticket, bot_proof = invitation(group, bot, 0, epoch.secret_key().to_hex(), ts)
+        async with asyncio.timeout(30):
+            await send(ws, "EVENT", ticket)
+            await wait_for(ws, "OK", ticket["id"])
+            while True:
+                state = await bot_api(api, "GET", "state")
+                if any(
+                    g["pubkey"] == pub(group) and g["subscribed"]
+                    for g in state["groups"]
+                ):
+                    break
+                await asyncio.sleep(0.25)
+            await authenticate(ws, challenge, epoch)
 
-            tags = member_tags(group, epoch, alice, ts)
-            await private_command(
-                ws,
-                "NIP-171 private group",
-                alice,
-                bot,
-                epoch.public_key(),
-                epoch,
-                tags,
-                [["h", pub(group)], ["epoch", "0"], ["invitation_proof", bot_proof]],
-            )
-            await private_command(
-                ws,
-                "NIP-17 DM after group authentication",
-                alice,
-                bot,
-                bot,
-                alice,
-                dm_tags,
-            )
-            definition = signed(alice, 34550, [["d", "prices"]], "Price room", ts)
-            async with asyncio.timeout(10):
-                await send(ws, "EVENT", definition)
-                await wait_for(ws, "OK", definition["id"])
-            await public_command(ws, alice, bot, room)
-        await bot_api(api, "POST", "running", {"running": False})
-        await check_connections()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+        tags = member_tags(group, epoch, alice, ts)
+        await private_command(
+            ws,
+            "NIP-171 private group",
+            alice,
+            bot,
+            epoch.public_key(),
+            epoch,
+            tags,
+            [["h", pub(group)], ["epoch", "0"], ["invitation_proof", bot_proof]],
+        )
+        await private_command(
+            ws,
+            "NIP-17 DM after group authentication",
+            alice,
+            bot,
+            bot,
+            alice,
+            dm_tags,
+        )
+        definition = signed(alice, 34550, [["d", "prices"]], "Price room", ts)
+        async with asyncio.timeout(10):
+            await send(ws, "EVENT", definition)
+            await wait_for(ws, "OK", definition["id"])
+        await public_command(ws, alice, bot, room)
+    await bot_api(api, "POST", "running", {"running": False})
+    await check_connections()
+    return bot

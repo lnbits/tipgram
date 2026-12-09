@@ -35,7 +35,7 @@ jobs:
     name: Build, package, and test with core
     needs: check
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       LNBITS_CORE_PATH: ${{ github.workspace }}/.ci/lnbits
     steps:

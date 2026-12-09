@@ -4,5 +4,5 @@ relay.test {
 		format json
 	}
 	tls internal
-	reverse_proxy relay:3334
+	reverse_proxy / policy:8080
 }

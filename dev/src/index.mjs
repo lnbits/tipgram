@@ -26,7 +26,11 @@ import {
   retryEnvelope,
   cleanEnvelopes
 } from './envelopes.mjs'
-import {setSchedule} from 'lnbits:extension/scheduler'
+import {
+  deleteSchedule,
+  listSchedules,
+  setSchedule
+} from 'lnbits:extension/scheduler'
 import {
   hexKey,
   relayUrl,
@@ -106,6 +110,7 @@ function readBot(create = false) {
     since: 0,
     relays: ['wss://relay.nostr.com'],
     splitJobs: true,
+    relayJobsSynced: true,
     sharedRelaySockets: true,
     rooms: [],
     sockets: {},
@@ -190,7 +195,7 @@ function state(bot) {
 export function getState() {
   const bot = readBot(true)
   closeRetiredSockets(bot)
-  if (!bot.splitJobs && bot.relays.length) {
+  if (!bot.relayJobsSynced || (!bot.splitJobs && bot.relays.length)) {
     prune(bot, now())
     schedule(bot, bot.running)
   }
@@ -292,18 +297,46 @@ export function setGroupSubscription(input) {
 
 const profileJob = 'maintain-profiles'
 
-function setJob(bot, handler, enabled) {
-  // Keep the installed job ID and handler for relay recovery on upgrade.
-  const id = 'tipgram-' + bot.id + (handler === 'maintain' ? '' : '-' + handler)
+function setJob(bot, handler, enabled, relay, existingId) {
   setSchedule({
-    id,
+    id:
+      handler === 'maintain' ? existingId : 'tipgram-' + bot.id + '-' + handler,
     handler,
     enabled,
     scope: 'user',
-    payloadJson: '{}',
+    payloadJson: json(relay ? {relay} : {}),
     timezone: 'UTC',
     cronExpression: handler === profileJob ? '*/5 * * * *' : '* * * * *'
   })
+}
+
+function syncRelayJobs(bot, running) {
+  // Read the scheduler's actual rows so an interrupted update can be retried.
+  const page = listSchedules({scope: 'user', limit: 100, offset: 0})
+  const jobs = JSON.parse(page.schedulesJson)
+    .filter(job => job.handler === 'maintain')
+    .map(job => ({...job, relay: JSON.parse(job.payload_json).relay}))
+  let legacy = jobs.find(job => !job.relay && job.id === 'tipgram-' + bot.id)
+  const desired = bot.relays.map(relay => {
+    let job = jobs.find(row => row.relay === relay)
+    if (!job && legacy) {
+      job = legacy
+      legacy = null
+    }
+    return {relay, job}
+  })
+  // Paused jobs also count against the approved limit. Remove obsolete rows
+  // before creating replacements, and keep the IDs of all retained relays.
+  for (const job of jobs) {
+    if (desired.some(item => item.job === job)) continue
+    if (job.enabled) setJob(bot, 'maintain', false, job.relay, job.id)
+    deleteSchedule({id: job.id, scope: 'user'})
+  }
+  for (const {relay, job} of desired) {
+    if (job?.relay === relay && job.enabled === running) continue
+    setJob(bot, 'maintain', running, relay, job?.id)
+  }
+  bot.relayJobsSynced = true
 }
 
 function hasMetadataWork(bot) {
@@ -317,7 +350,8 @@ function scheduleProfile(bot, enabled) {
 }
 
 function schedule(bot, running) {
-  for (const handler of ['maintain', 'retry-messages', 'check-payments'])
+  syncRelayJobs(bot, running)
+  for (const handler of ['retry-messages', 'check-payments'])
     setJob(bot, handler, running)
   setJob(bot, profileJob, running || hasMetadataWork(bot))
   bot.profileJob = running || hasMetadataWork(bot)
@@ -425,6 +459,7 @@ export function saveSettings(input) {
   }
   bot.relays = nextRelays
   const relaysChanged = json(nextRelays) !== json(previousRelays)
+  if (relaysChanged) bot.relayJobsSynced = false
   if (changedKey || relaysChanged) advertise(bot)
   if (
     nextProfile &&
@@ -462,6 +497,10 @@ export function saveSettings(input) {
   prune(bot, now())
   bot.inbox = bot.inbox.filter(item => bot.relays.includes(item.origin))
   save(bot)
+  if (!bot.relayJobsSynced) {
+    syncRelayJobs(bot, bot.running)
+    save(bot)
+  }
   closeRetiredSockets(bot)
   if (bot.running) refresh(bot, removedRooms)
   if (
@@ -504,14 +543,15 @@ export function setRunning(input) {
   if (running && !bot.relays.length)
     return fail('Save at least one relay first.')
   if (running) {
-    schedule(bot, true)
     if (!bot.running) {
       bot.since = now()
       for (const socket of Object.values(bot.sockets)) socket.resubscribe = true
     }
     bot.running = true
+    bot.relayJobsSynced = false
     save(bot)
-    connectNext(bot)
+    schedule(bot, true)
+    connectRelay(bot, bot.relays[0])
   } else {
     stopBot(bot)
   }
@@ -521,6 +561,7 @@ export function setRunning(input) {
 function stopBot(bot) {
   if (bot.running) bot.inboxGeneration = (bot.inboxGeneration || 0) + 1
   bot.running = false
+  bot.relayJobsSynced = false
   bot.inbox = []
   for (const item of bot.outgoing) item.expires = 0
   prune(bot, now())
@@ -654,7 +695,7 @@ function authenticateNext(bot, url) {
   send(socket, ['AUTH', event])
 }
 
-function handleAuthResult(bot, url, id, accepted) {
+function handleAuthResult(bot, url, id, accepted, reason) {
   const socket = bot.sockets[url]
   const key = Object.keys(socket.authKeys || {}).find(
     key => socket.authKeys[key]?.id === id
@@ -675,6 +716,10 @@ function handleAuthResult(bot, url, id, accepted) {
       socket.groups[key] = true
       subscribeGroup(socket, key)
     }
+  }
+  if (!accepted) {
+    const identity = key === bot.pub ? 'bot' : 'group'
+    logRelayFailure(url, identity + ' authentication rejected', reason)
   }
   authenticateNext(bot, url)
   if (accepted) save(bot)
@@ -767,28 +812,61 @@ function publishCached(bot, socket, item) {
   if (event) send(socket, ['EVENT', event])
 }
 
-function connectNext(bot) {
-  const index = bot.cursor % bot.relays.length
-  const url = bot.relays[index]
-  // Advance before I/O so an unreachable relay cannot starve the others.
-  if (bot.cursor !== index + 1) {
-    bot.cursor = index + 1
-    save(bot)
-  }
+function logRelayFailure(url, operation, reason) {
+  // Relay text is untrusted. Keep protocol diagnostics on one line and
+  // strip credentials, encoded events and keys before writing the server log.
+  const detail =
+    typeof reason === 'string'
+      ? reason
+          .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')
+          .replace(/(?:wss?|https?):\/\/\S+/gi, '[URL]')
+          .replace(
+            /(?:bearer\s+|(?:token|secret|password|authorization|api[-_ ]?key)\s*[:=]\s*)\S+/gi,
+            '[redacted]'
+          )
+          .replace(/[a-z0-9+/_=-]{32,}/gi, '[redacted]')
+          .trim()
+          .slice(0, 160)
+      : ''
+  const [origin, ...path] = url.slice(6).split('/')
+  const endpoint =
+    'wss://' +
+    [
+      origin,
+      ...path.map(part => (part.length >= 32 ? '[redacted]' : part))
+    ].join('/')
+  host.log({
+    level: 'warning',
+    message: endpoint + ' ' + operation + (detail ? ': ' + detail : '')
+  })
+}
+
+function logRecovery(step) {
+  host.log({level: 'debug', message: 'Relay recovery ' + step})
+}
+
+function connectRelay(bot, url) {
+  const relay = url.split('/')[2]
+  logRecovery('prepare relay=' + relay)
   for (const active of Object.keys(bot.sockets)) {
     if (!bot.relays.includes(active)) closeSocket(bot, active)
   }
+  logRecovery('open relay=' + relay)
   const id = host.websocketOpen({url, name: url}).connectionId
   let socket = bot.sockets[url]
   if (id !== socket?.id) {
     socket = bot.sockets[url] = {id, resubscribe: true}
   }
   if (socket.resubscribe) {
+    logRecovery('subscribe relay=' + relay)
     delete socket.resubscribe
     save(bot)
     subscribe(bot, url)
     send(socket, ['EVENT', bot.advertisement])
   }
+  logRecovery(
+    'sync groups relay=' + relay + ' groups=' + Object.keys(bot.groups).length
+  )
   syncGroups(bot, url)
 }
 
@@ -811,11 +889,28 @@ function prune(bot, clock) {
 }
 
 // Each scheduled export gets its own WASM fuel allowance and the same owner lock.
-export function maintain() {
+export function maintain(input) {
+  logRecovery('load bot')
   const bot = readBot()
   if (bot?.running) {
+    logRecovery('close retired sockets')
     closeRetiredSockets(bot)
-    connectNext(bot)
+    const {data, scheduleId} = JSON.parse(input)
+    const relay = data?.relay
+    if (bot.relays.includes(relay)) connectRelay(bot, relay)
+    else if (
+      !relay &&
+      scheduleId === 'tipgram-' + bot.id &&
+      !bot.relayJobsSynced &&
+      bot.relays.length
+    ) {
+      // Only an authenticated request can replace legacy schedules. Keep
+      // recovery running until the operator first opens the upgraded bot.
+      const index = (bot.cursor || 0) % bot.relays.length
+      bot.cursor = index + 1
+      save(bot)
+      connectRelay(bot, bot.relays[index])
+    }
   }
   return ok({})
 }
@@ -1243,6 +1338,12 @@ export function relayEvent(input) {
   )
   if (!url) return ok({})
   if (message.type === 'closed') {
+    if (Number.isInteger(message.code) && ![1000, 1001].includes(message.code))
+      logRelayFailure(
+        url,
+        'connection closed (' + message.code + ')',
+        message.reason
+      )
     delete bot.sockets[url]
     save(bot)
     return ok({})
@@ -1261,6 +1362,20 @@ export function relayEvent(input) {
   }
   if (!Array.isArray(frame)) return ok({})
   const socket = bot.sockets[url]
+  if (frame[0] === 'CLOSED') {
+    const sub = frame[1]
+    const label =
+      socket.groups?.[sub] !== undefined && hexKey.test(sub)
+        ? 'private group'
+        : sub === 'chat'
+          ? 'DM'
+          : sub === 'rooms'
+            ? 'public room'
+            : sub === 'group-profiles' || (bot.lookup && sub === bot.lookup.id)
+              ? 'profile'
+              : null
+    if (label) logRelayFailure(url, label + ' subscription closed', frame[2])
+  }
   if (
     bot.lookup &&
     socket.lookup === bot.lookup.id &&
@@ -1326,7 +1441,14 @@ export function relayEvent(input) {
     authenticateNext(bot, url)
   }
   if (type === 'OK' && hexKey.test(sub) && typeof value === 'boolean') {
-    if (handleAuthResult(bot, url, sub, value)) return ok({})
+    if (handleAuthResult(bot, url, sub, value, frame[3])) return ok({})
+    if (
+      !value &&
+      (sub === bot.advertisement?.id ||
+        sub === bot.profileEvent?.id ||
+        bot.outgoing.some(item => item.id === sub))
+    )
+      logRelayFailure(url, 'event publication rejected', frame[3])
     if (value) {
       const item = bot.outgoing.find(
         item =>

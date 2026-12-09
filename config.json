@@ -3,7 +3,7 @@
   "name": "Tipgram",
   "short_description": "Lightning tips, invoices, balances and bitcoin prices in Nostr chats.",
   "tile": "/tipgram/static/assets/icon.png",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "min_lnbits_version": "1.7.1",
   "extension_type": "wasm",
   "admin_only": true,
@@ -159,7 +159,7 @@
           "handler": "maintain",
           "cron_expression": "* * * * *",
           "timezone": "UTC",
-          "max_jobs_per_user": 1
+          "max_jobs_per_user": 3
         },
         {
           "handler": "retry-messages",

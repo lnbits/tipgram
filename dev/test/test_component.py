@@ -33,7 +33,10 @@ class RelayHarness:
         self.now = int(time.time())
         self.rate_lookups = 0
         self.wraps = 0
-        self.jobs = {}
+        self.job_rows = {}
+        self.open_attempts = []
+        self.unavailable = set()
+        self.logs = []
         self.user = uuid4().hex
         self.limits = {
             k: v
@@ -52,7 +55,13 @@ class RelayHarness:
                 return {"timestamp": self.now}
             if name == "nostr.gift_wrap":
                 self.wraps += 1
+            if name == "system.log":
+                self.logs.append((req.level, req.message))
+                return {"ok": True}
             if name == "websocket.open":
+                self.open_attempts.append(req.url)
+                if req.url in self.unavailable:
+                    raise ValueError(f"Cannot open WebSocket {req.url}: connection refused")
                 if self.server:
                     assert req.url == self.server.url
                 socket = self.sockets.setdefault(req.name, uuid4().hex)
@@ -77,13 +86,28 @@ class RelayHarness:
                 policy = next(
                     p for p in self.ext.config.permissions if p.id == "scheduler.user"
                 )
-                assert any(
-                    p["handler"] == req.handler
-                    and p["cron_expression"] == req.cron_expression
+                limit = next(
+                    p["max_jobs_per_user"]
                     for p in policy.policies
+                    if p["handler"] == req.handler
+                    and p["cron_expression"] == req.cron_expression
                 )
-                self.jobs[req.id] = req.enabled
+                assert (
+                    req.id in self.job_rows
+                    or sum(
+                        row["handler"] == req.handler for row in self.job_rows.values()
+                    )
+                    < limit
+                )
+                self.job_rows[req.id] = req.model_dump()
                 return {"scheduleJson": "{}"}
+            if name == "scheduler.list":
+                assert api.context == "user" and req.scope == "user"
+                rows = list(self.job_rows.values())[req.offset : req.offset + req.limit]
+                return {"schedulesJson": json.dumps(rows)}
+            if name == "scheduler.delete":
+                assert api.context == "user" and req.scope == "user"
+                return {"deleted": self.job_rows.pop(req.id, None) is not None}
             if name == "utils.currencies.rate":
                 self.rate_lookups += 1
                 assert req.currency in ("EUR", "USD")
@@ -133,6 +157,29 @@ class RelayHarness:
                 "relay-event", {"type": "closed", "connectionId": self.closed.pop(0)}
             )
         return response["data"]
+
+    @property
+    def jobs(self):
+        return {key: row["enabled"] for key, row in self.job_rows.items()}
+
+    def relay_jobs(self):
+        return {
+            json.loads(row["payload_json"])["relay"]: row["id"]
+            for row in self.job_rows.values()
+            if row["handler"] == "maintain"
+        }
+
+    async def maintain(self, url=RELAY):
+        row = self.job_rows[self.relay_jobs()[url]]
+        assert row["enabled"]
+        await self.call(
+            "maintain",
+            {
+                "scheduleId": row["id"],
+                "scheduledAt": self.now,
+                "data": json.loads(row["payload_json"]),
+            },
+        )
 
     async def frame(self, value, url=RELAY):
         await self.call(
@@ -250,7 +297,7 @@ async def test_price_conversations(relay):
     # Interoperate with Anagram's proof-carrying seal, then verify the bot's own ticket.
     invite, bot_proof = invitation(group, target, 0, epoch.secret_key().to_hex(), ts)
     await relay.frame(["EVENT", "chat", invite])
-    await relay.call("maintain")
+    await relay.maintain()
     joined = (await relay.call("get-state"))["groups"]
     assert joined == [
         {
@@ -271,6 +318,11 @@ async def test_price_conversations(relay):
         "tags"
     ]
     await relay.frame(["CLOSED", sub, "auth-required: authenticate as recipient"])
+    assert (
+        "warning",
+        RELAY
+        + " private group subscription closed: auth-required: authenticate as recipient",
+    ) in relay.logs
     await relay.frame(["OK", auth["id"], True, ""])
     assert relay.frames[-1][1][:2] == ["REQ", sub]
     assert relay.frames[-1][1][2]["#p"] == [sub]
@@ -303,7 +355,7 @@ async def test_price_conversations(relay):
         ts,
     )
     await relay.frame(["EVENT", sub, forged])
-    await relay.call("maintain")
+    await relay.maintain()
     assert not relay.published(1059)
     profile = sdk.Nip19Profile(target, [sdk.RelayUrl.parse(RELAY)]).to_bech32()
     price = f"nostr:{profile} /price EUR"
@@ -313,7 +365,7 @@ async def test_price_conversations(relay):
     )  # Wrong subscription on the same connection.
     assert not relay.published(1059)
     await relay.frame(["EVENT", sub, command])
-    await relay.call("maintain")
+    await relay.maintain()
     group_reply = relay.published(1059)[-1]
     opened = await sdk.UnwrappedGift.from_gift_wrap(
         sdk.NostrSigner.keys(epoch), sdk.Event.from_json(json.dumps(group_reply))
@@ -328,13 +380,13 @@ async def test_price_conversations(relay):
     count = len(relay.published(1059))
     again = await gift(alice, epoch.public_key(), proof, price, ts)
     await relay.frame(["EVENT", sub, again])
-    await relay.call("maintain")
+    await relay.maintain()
     assert len(relay.published(1059)) == count
 
     new_epoch = sdk.Keys.generate()
     conflict, _ = invitation(group, target, 0, new_epoch.secret_key().to_hex(), ts)
     await relay.frame(["EVENT", "chat", conflict])
-    await relay.call("maintain")
+    await relay.maintain()
     assert (await relay.call("get-state"))["groups"][0]["conflict"]
     assert (RELAY, ["CLOSE", sub]) in relay.frames
     assert set(relay.sockets) == {RELAY}
@@ -363,7 +415,7 @@ async def test_price_conversations(relay):
 
     # Restart drops all of the old socket's authorizations, then uses a new challenge.
     old_socket = relay.sockets.pop(RELAY)
-    await relay.call("maintain")
+    await relay.maintain()
     assert set(relay.sockets) == {RELAY} and relay.sockets[RELAY] != old_socket
     await relay.frame(["AUTH", "fresh"])
     auth = relay.frames[-1][1][1]
@@ -371,10 +423,17 @@ async def test_price_conversations(relay):
     await relay.frame(["OK", auth["id"], True, ""])
     auth = relay.frames[-1][1][1]
     assert auth["pubkey"] == new_sub
-    await relay.frame(["OK", auth["id"], False, "restricted"])
+    await relay.frame(
+        ["OK", auth["id"], False, "error: already authenticated\ntoken=private"]
+    )
+    assert (
+        "warning",
+        RELAY
+        + " group authentication rejected: error: already authenticated [redacted]",
+    ) in relay.logs
     healthy_socket = relay.sockets[RELAY]
     relay.now += 61
-    await relay.call("maintain")
+    await relay.maintain()
     assert relay.sockets == {RELAY: healthy_socket}
     assert relay.frames[-1][1][1]["pubkey"] == new_sub
     paused = await relay.call(
@@ -398,7 +457,8 @@ async def test_relay_edits_and_stop_on_last_removal(relay):
 
     async def edit(url, enabled, expect_error=False):
         return await relay.call(
-            "save-settings", {"relay": {"url": url, "enabled": enabled}},
+            "save-settings",
+            {"relay": {"url": url, "enabled": enabled}},
             expect_error=expect_error,
         )
 
@@ -415,10 +475,10 @@ async def test_relay_edits_and_stop_on_last_removal(relay):
     state = await edit(default, False)
     assert state["running"] and state["rooms"] == [room]
     assert state["relays"] == [RELAY] and default not in relay.sockets
-    await relay.call("maintain")
+    await relay.maintain()
     invite, _ = invitation(group, target, 0, epoch.secret_key().to_hex(), relay.now)
     await relay.frame(["EVENT", "chat", invite])
-    await relay.call("maintain")
+    await relay.maintain()
     state = await relay.call("get-state")
     assert state["connected"] == [RELAY] and set(relay.sockets) == {RELAY}
     assert len(state["groups"]) == 1
@@ -427,12 +487,39 @@ async def test_relay_edits_and_stop_on_last_removal(relay):
     assert not stopped["running"] and stopped["groups"] == state["groups"]
     assert stopped["relays"] == stopped["connected"] == []
     assert not relay.sockets and not any(relay.jobs.values())
-    await relay.call("maintain")
+    await relay.call("maintain", {"data": {"relay": RELAY}})
     await relay.call("set-running", {"running": True}, expect_error=True)
     assert (await relay.call("get-state"))["relays"] == []
     assert not relay.sockets
     added = await edit(SECOND, True)
     assert added["relays"] == [SECOND] and not added["running"]
+
+
+@pytest.mark.anyio
+async def test_relay_schedules_track_config_and_ignore_removed_relays(relay):
+    await relay.call("save-settings", {"relays": [RELAY, SECOND, THIRD]})
+    await relay.call("set-running", {"running": True})
+    ids = relay.relay_jobs()
+    assert len(set(ids.values())) == 3
+    relay.open_attempts.clear()
+    relay.unavailable.add(SECOND)
+    with pytest.raises(Exception, match="connection refused"):
+        await relay.maintain(SECOND)
+    await relay.maintain(THIRD)
+    assert relay.open_attempts == [SECOND, THIRD]
+    assert set(relay.sockets) == {RELAY, THIRD}
+    await relay.call("save-settings", {"relays": [THIRD, RELAY, SECOND]})
+    assert relay.relay_jobs() == ids
+    await relay.call("save-settings", {"relays": [THIRD, RELAY]})
+    assert relay.relay_jobs() == {url: ids[url] for url in (RELAY, THIRD)}
+    relay.open_attempts.clear()
+    await relay.call("maintain", {"scheduleId": ids[SECOND], "data": {"relay": SECOND}})
+    assert not relay.open_attempts
+    await relay.call("set-running", {"running": False})
+    assert not any(relay.jobs.values())
+    await relay.call("set-running", {"running": True})
+    assert all(relay.jobs.values())
+    assert relay.relay_jobs() == {url: ids[url] for url in (RELAY, THIRD)}
 
 
 @pytest.mark.anyio
@@ -445,8 +532,8 @@ async def test_cached_replies_follow_command_relays(relay):
         "save-settings", {"relays": [RELAY, SECOND, THIRD], "rooms": [room]}
     )
     await relay.call("set-running", {"running": True})
-    await relay.call("maintain")
-    await relay.call("maintain")
+    await relay.maintain(SECOND)
+    await relay.maintain(THIRD)
     assert set(relay.sockets) == {RELAY, SECOND, THIRD}
 
     command = await gift(alice, target, tags, "/price EUR", relay.now)
@@ -519,7 +606,7 @@ async def test_groups_and_dms_share_one_connection_per_relay(relay):
     target = sdk.PublicKey.parse((await relay.call("get-state"))["npub"])
     await relay.call("save-settings", {"relays": [RELAY, SECOND], "rooms": []})
     await relay.call("set-running", {"running": True})
-    await relay.call("maintain")
+    await relay.maintain(SECOND)
     sockets = relay.sockets.copy()
     assert set(sockets) == {RELAY, SECOND}
     epochs = [sdk.Keys.generate(), sdk.Keys.generate()]
@@ -581,11 +668,12 @@ async def test_shared_connections_at_group_limit(relay, tmp_path):
         }
     with sqlite3.connect(tmp_path / "ext_tipgram.sqlite3") as db:
         db.execute(
-            "UPDATE bots SET groups_json=?", (json.dumps(groups, separators=(",", ":")),)
+            "UPDATE bots SET groups_json=?",
+            (json.dumps(groups, separators=(",", ":")),),
         )
     await relay.call("set-running", {"running": True})
-    await relay.call("maintain")
-    await relay.call("maintain")
+    await relay.maintain(SECOND)
+    await relay.maintain(THIRD)
     assert set(relay.sockets) == set(urls)
     expected = {target.to_hex(), *(group["key"] for group in groups.values())}
     for url in urls:
@@ -600,8 +688,11 @@ async def test_shared_connections_at_group_limit(relay, tmp_path):
 
     peer = sdk.Keys.generate()
     command = await gift(
-        peer, epoch.public_key(), member_tags(group, epoch, peer, relay.now),
-        "/price", relay.now,
+        peer,
+        epoch.public_key(),
+        member_tags(group, epoch, peer, relay.now),
+        "/price",
+        relay.now,
     )
     await relay.frame(["EVENT", pub(epoch), command], THIRD)
     assert (await unwrap(epoch, relay.published(1059, THIRD)[-1])).sender() == target
@@ -653,7 +744,7 @@ async def test_group_price_delivery_through_relay(relay, require_auth):
     relay.now += 1
     offline = await gift(alice, epoch.public_key(), proof, "/price EUR", relay.now)
     server.publish(offline)
-    await relay.call("maintain")
+    await relay.maintain()
     await server.flush(relay)
     replies = relay.published(1059)
     assert len(replies) == relay.rate_lookups == 3
@@ -707,9 +798,9 @@ async def test_personal_inbox_with_public_room_through_relay(relay):
     assert public["pubkey"] == target.to_hex()
     assert any(t[:2] == ["q", post["id"]] for t in public["tags"])
     wraps = relay.published(1059)
-    assert len({event["id"] for event in wraps}) == 1, (
-        "Expected a private reply alongside the public reply"
-    )
+    assert (
+        len({event["id"] for event in wraps}) == 1
+    ), "Expected a private reply alongside the public reply"
     private = await unwrap(alice, wraps[0])
     assert private.sender() == target
     assert private.rumor().content() == "1 BTC = 92,345.67 EUR"
@@ -752,8 +843,8 @@ async def test_wallet_commands_use_verified_authors_and_real_wallets(
     config = {"relays": [RELAY, SECOND], "rooms": [room]}
     await relay.call("save-settings", config)
     await relay.call("set-running", {"running": True})
-    await relay.call("maintain")
-    await relay.call("maintain")
+    await relay.maintain()
+    await relay.maintain(SECOND)
 
     def post(author, command, ts=None):
         return signed(author, 9, [["a", room]], command, ts or relay.now)
@@ -824,7 +915,7 @@ async def test_wallet_commands_use_verified_authors_and_real_wallets(
     assert payment.success
     event = _wasm_invoice_paid_payload(payment)
     # Rotating the signer must preserve existing wallet links, pending invoice
-    # bindings, command receipts, the ban list and the four scheduler jobs.
+    # bindings, command receipts, the ban list and the existing scheduler jobs.
     blocked = sdk.Keys.generate().public_key().to_bech32()
     await relay.call("block-user", {"npub": blocked, "blocked": True})
     directory = (await relay.call("get-users"))["users"]
@@ -835,9 +926,9 @@ async def test_wallet_commands_use_verified_authors_and_real_wallets(
         "save-settings", {**config, "nsec": replacement.secret_key().to_bech32()}
     )
     assert updated["npub"] == target.to_bech32() and updated["banned"] == [blocked]
-    assert list(relay.jobs.values()) == [True] * 4
-    await relay.call("maintain")
-    await relay.call("maintain")
+    assert list(relay.jobs.values()) == [True] * 5
+    await relay.maintain()
+    await relay.maintain(SECOND)
     assert (await relay.call("get-users"))["users"] == directory
     await relay.frame(["EVENT", "rooms", post(bob, "/balance", relay.now + 2)])
     assert await dm_text(bob) == "Your balance: 885 sats."
@@ -1108,7 +1199,7 @@ async def test_backlog_and_fuel_trap_do_not_block_reconnect_or_live_price(
         await relay.call("relay-event", {"connectionId": old, "type": "closed"})
         with pytest.raises(WasmtimeError, match="fuel"):
             await relay.call("retry-messages")
-        await relay.call("maintain")
+        await relay.maintain()
         assert relay.sockets[RELAY] != old
         # The next command must reply before any other scheduled handler runs.
         fresh = await gift(peer, target, tags, "/price EUR", relay.now)
@@ -1141,6 +1232,7 @@ async def test_upgrade_recovers_existing_schedule_and_legacy_inbox(relay, tmp_pa
         ).fetchone()
         bot = json.loads(raw)
         bot.pop("splitJobs", None)
+        bot.pop("relayJobsSynced", None)
         bot.pop("sharedRelaySockets")
         group, epoch = sdk.Keys.generate(), sdk.Keys.generate()
         bot["groups"] = {
@@ -1171,7 +1263,14 @@ async def test_upgrade_recovers_existing_schedule_and_legacy_inbox(relay, tmp_pa
             (bot["id"] + ":inbox:0", json.dumps(event), owner),
         )
     old_job = "tipgram-" + bot["id"]
-    relay.jobs = {old_job: True}
+    relay.job_rows = {
+        old_job: {
+            "id": old_job,
+            "enabled": True,
+            "handler": "maintain",
+            "payload_json": "{}",
+        }
+    }
     upgraded = await relay.call("get-state")
     assert upgraded["npub"] == target.to_bech32() and upgraded["connected"] == []
     assert [g["pubkey"] for g in upgraded["groups"]] == [pub(group)]
@@ -1180,7 +1279,7 @@ async def test_upgrade_recovers_existing_schedule_and_legacy_inbox(relay, tmp_pa
         old_job + suffix: True
         for suffix in ("", "-retry-messages", "-check-payments", "-maintain-profiles")
     }
-    await relay.call("maintain")
+    await relay.maintain()
     assert not relay.published(1059)
     await relay.call("retry-messages")
     (reply,) = relay.published(1059)

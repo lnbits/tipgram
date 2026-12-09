@@ -11,6 +11,7 @@ interface host {
   record write-request { table: string, data-json: string }
   record written { ok: bool }
   record time { timestamp: u64 }
+  record log-request { level: string, message: string }
   record open-request { url: string, name: option<string> }
   record connection { connection-id: string }
   record send-request { connection-id: string, text: string }
@@ -50,6 +51,7 @@ interface host {
   pay-invoice: func(request: pay-request) -> pay-response;
   pay-lnurl: func(request: lnurl-request) -> pay-response;
   now: func() -> time;
+  log: func(request: log-request) -> written;
   storage-get-paginated: func(request: page-request) -> page;
   storage-get: func(request: read-request) -> row;
   storage-delete: func(request: read-request) -> written;
@@ -106,7 +108,13 @@ interface scheduler {
     payload-json: string, enabled: bool, scope: string
   }
   record job { schedule-json: string }
+  record list-request { scope: string, limit: u32, offset: u32 }
+  record job-list { schedules-json: string }
+  record delete-request { id: string, scope: string }
+  record delete-result { deleted: bool }
   set-schedule: func(request: settings) -> job;
+  list-schedules: func(request: list-request) -> job-list;
+  delete-schedule: func(request: delete-request) -> delete-result;
 }
 
 world tipgram {

@@ -275,7 +275,8 @@ window.tipgramView = (() => {
     const summary = bot
       ? connected.length + ' / ' + urls.length + ' relays connected'
       : 'Loading relays…'
-    const canAdd = bot && !s.busy && urls.length < 3 && s.relayUrl.trim()
+    const atLimit = bot && urls.length >= bot.relayLimit
+    const canAdd = bot && !s.busy && !atLimit && s.relayUrl.trim()
     const add = () => {
       if (canAdd) a.changeRelay(s.relayUrl.trim(), true)
     }
@@ -328,11 +329,11 @@ window.tipgramView = (() => {
           {
             class: 'tipgram-grow',
             maxlength: 128,
-            hint: urls.length >= 3 ? 'Maximum of three relays.' : undefined,
+            hint: atLimit ? `Maximum of ${bot.relayLimit} relays.` : undefined,
             placeholder: 'wss://…',
             spellcheck: false,
             autocomplete: 'off',
-            disable: !bot || urls.length >= 3,
+            disable: !bot || atLimit,
             onKeydown: event => {
               if (event.key === 'Enter') add()
             }

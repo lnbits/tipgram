@@ -466,7 +466,6 @@ async def test_relay_edits_and_stop_on_last_removal(relay):
     assert relay.published(10050, default)[-1]["tags"] == [["relay", default]]
     await edit(RELAY, True)
     await edit(SECOND, True)
-    await edit(THIRD, True, expect_error=True)
     await edit(RELAY.upper() + "/", True, expect_error=True)
     await edit("https://invalid.example", True, expect_error=True)
     state = await relay.call("save-settings", {"rooms": [room]})
@@ -493,6 +492,37 @@ async def test_relay_edits_and_stop_on_last_removal(relay):
     assert not relay.sockets
     added = await edit(SECOND, True)
     assert added["relays"] == [SECOND] and not added["running"]
+
+
+@pytest.mark.anyio
+async def test_sixteen_relay_limit(relay):
+    urls = [f"wss://relay-{i}.example" for i in range(16)]
+    await relay.call("save-settings", {"relays": urls[:-1]})
+    await relay.call("set-running", {"running": True})
+    state = await relay.call(
+        "save-settings", {"relay": {"url": urls[-1], "enabled": True}}
+    )
+    assert state["relayLimit"] == len(urls)
+    assert state["relays"] == urls
+    jobs = relay.relay_jobs()
+    assert set(jobs) == set(urls)
+    for url in urls[1:]:
+        await relay.maintain(url)
+    assert set(relay.sockets) == set(urls)
+
+    extra = "wss://extra.example"
+    for payload in (
+        {"relay": {"url": extra, "enabled": True}},
+        {"relays": [*urls, extra]},
+    ):
+        error = await relay.call("save-settings", payload, expect_error=True)
+        assert "up to 16" in error
+    assert (await relay.call("get-state"))["relays"] == urls
+    assert relay.relay_jobs() == jobs
+    await relay.call("save-settings", {"relay": {"url": urls[-1], "enabled": False}})
+    await relay.call("save-settings", {"relay": {"url": extra, "enabled": True}})
+    await relay.maintain(extra)
+    assert set(relay.sockets) == set(relay.relay_jobs()) == {*urls[:-1], extra}
 
 
 @pytest.mark.anyio
@@ -651,8 +681,8 @@ async def test_shared_connections_at_group_limit(relay, tmp_path):
     import sqlite3
 
     target = sdk.PublicKey.parse((await relay.call("get-state"))["npub"])
-    urls = (RELAY, SECOND, THIRD)
-    await relay.call("save-settings", {"relays": list(urls), "rooms": []})
+    urls = [f"wss://group-relay-{i}.example" for i in range(16)]
+    await relay.call("save-settings", {"relays": urls, "rooms": []})
     groups = {}
     for _ in range(32):
         group, epoch = sdk.Keys.generate(), sdk.Keys.generate()
@@ -672,8 +702,8 @@ async def test_shared_connections_at_group_limit(relay, tmp_path):
             (json.dumps(groups, separators=(",", ":")),),
         )
     await relay.call("set-running", {"running": True})
-    await relay.maintain(SECOND)
-    await relay.maintain(THIRD)
+    for url in urls[1:]:
+        await relay.maintain(url)
     assert set(relay.sockets) == set(urls)
     expected = {target.to_hex(), *(group["key"] for group in groups.values())}
     for url in urls:
@@ -694,11 +724,24 @@ async def test_shared_connections_at_group_limit(relay, tmp_path):
         "/price",
         relay.now,
     )
-    await relay.frame(["EVENT", pub(epoch), command], THIRD)
-    assert (await unwrap(epoch, relay.published(1059, THIRD)[-1])).sender() == target
+    await relay.frame(["EVENT", pub(epoch), command], urls[-1])
+    assert (await unwrap(epoch, relay.published(1059, urls[-1])[-1])).sender() == target
     dm = await gift(peer, target, [["p", target.to_hex()]], "/price", relay.now)
-    await relay.frame(["EVENT", "chat", dm], THIRD)
-    assert (await unwrap(peer, relay.published(1059, THIRD)[-1])).sender() == target
+    await relay.frame(["EVENT", "chat", dm], urls[-1])
+    assert (await unwrap(peer, relay.published(1059, urls[-1])[-1])).sender() == target
+
+    await relay.call(
+        "set-group-subscription", {"pubkey": pub(group), "subscribed": False}
+    )
+    await relay.maintain(urls[-1])
+    assert (urls[-1], ["CLOSE", pub(epoch)]) in relay.frames
+    await relay.call(
+        "set-group-subscription", {"pubkey": pub(group), "subscribed": True}
+    )
+    stopped = await relay.call("set-running", {"running": False})
+    assert not stopped["connected"] and not any(relay.jobs.values())
+    with sqlite3.connect(tmp_path / "ext_tipgram.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM relay_sessions").fetchone() == (0,)
 
 
 @pytest.mark.anyio

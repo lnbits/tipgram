@@ -54,6 +54,7 @@ const now = () => Number(host.now().timestamp)
 const ok = data => json({ok: true, data})
 const fail = error => json({ok: false, error})
 const WINDOW = 900
+const MAX_RELAYS = 16
 const MAX_PENDING = 24
 const MAX_CACHED = 256
 const encode = value => crypto.encodeNip19({prefix: 'npub', value}).encoded
@@ -179,6 +180,7 @@ function state(bot) {
     profilePending: bot.publishTo?.length || 0,
     running: bot.running,
     relays: bot.relays,
+    relayLimit: MAX_RELAYS,
     rooms: bot.rooms,
     banned: (bot.banned || []).map(encode),
     connected: bot.relays.filter(url => bot.sockets[url]?.id),
@@ -402,9 +404,13 @@ export function saveSettings(input) {
       ? [...bot.relays, url]
       : bot.relays.filter(item => item !== url)
   }
-  if (!Array.isArray(relays) || relays.length > 3 || !relays.every(relayUrl))
+  if (
+    !Array.isArray(relays) ||
+    relays.length > MAX_RELAYS ||
+    !relays.every(relayUrl)
+  )
     return fail(
-      'Enter up to three wss:// relay URLs (up to 128 characters each).'
+      `Enter up to ${MAX_RELAYS} wss:// relay URLs (up to 128 characters each).`
     )
   if (!Array.isArray(rooms) || rooms.length > 16 || !rooms.every(roomAddress))
     return fail(
@@ -511,27 +517,49 @@ export function saveSettings(input) {
   return ok(state(bot))
 }
 
-// Keep the existing close queue so an interrupted removal or key change can resume.
+function queueSocketClose(id) {
+  host.storageSet({
+    table: 'relay_sessions',
+    dataJson: json({id, closing: true, value_json: ''})
+  })
+}
+
 function retireSockets(bot, keepRelays) {
-  const close = (bot.closeOnRotate ||= [])
   for (const [url, socket] of Object.entries(bot.sockets)) {
     if (keepRelays.includes(url)) continue
-    if (socket.id) close.push(socket.id)
+    if (socket.id) queueSocketClose(socket.id)
     delete bot.sockets[url]
   }
 }
 
 function closeRetiredSockets(bot) {
-  while (bot.closeOnRotate?.length) {
-    const connectionId = bot.closeOnRotate.shift()
+  // Resume any closes queued by releases before 0.4.6.
+  if (bot.closeOnRotate?.length) {
+    for (const id of bot.closeOnRotate) queueSocketClose(id)
+    delete bot.closeOnRotate
     save(bot)
-    host.websocketClose({connectionId})
+  }
+  const page = host.storageGetPaginated({
+    table: 'relay_sessions',
+    filtersJson: json({closing: true}),
+    search: '',
+    searchFields: [],
+    sortBy: 'id',
+    descending: false,
+    limit: MAX_RELAYS,
+    offset: 0
+  })
+  for (const {id} of JSON.parse(page.rowsJson)) {
+    // A disconnected socket can reject the close. Continue with the next
+    // pending ID on a retry without rewriting the whole bot for each attempt.
+    host.storageDelete({table: 'relay_sessions', id})
+    host.websocketClose({connectionId: id})
   }
 }
 
 function closeSocket(bot, url) {
   const id = bot.sockets[url]?.id
-  delete bot.sockets[url]
+  forgetSocket(bot, url)
   save(bot)
   if (id) host.websocketClose({connectionId: id})
 }
@@ -631,18 +659,59 @@ function subscribeGroupProfiles(socket, groups) {
   } else send(socket, ['CLOSE', 'group-profiles'])
 }
 
+// A relay job only needs its own subscriptions and authentication state.
+const relaySessions = new WeakMap()
+
+function readRelaySession(bot, url) {
+  const socket = bot.sockets[url]
+  const cached = relaySessions.get(socket)
+  if (cached) return cached
+  const data = host.storageGet({
+    table: 'relay_sessions',
+    id: socket.id
+  }).dataJson
+  const row = data && JSON.parse(data)
+  // Older releases kept these fields in the bot row until the socket reopened.
+  const session = row?.value_json
+    ? JSON.parse(row.value_json)
+    : {
+        groups: socket.groups || {},
+        authKeys: socket.authKeys || {},
+        challenge: socket.challenge
+      }
+  relaySessions.set(socket, session)
+  return session
+}
+
+function saveRelaySession(bot, url, session) {
+  host.storageSet({
+    table: 'relay_sessions',
+    dataJson: json({
+      id: bot.sockets[url].id,
+      value_json: json(session)
+    })
+  })
+}
+
+function forgetSocket(bot, url) {
+  const id = bot.sockets[url]?.id
+  if (id) host.storageDelete({table: 'relay_sessions', id})
+  delete bot.sockets[url]
+}
+
 function syncGroups(bot, url) {
   if (!bot.running) return
   const socket = bot.sockets[url]
   const groups = activeGroups(bot)
   const wanted = new Set(groups.map(([, group]) => group.key))
-  const subscriptions = (socket.groups ||= {})
+  const session = readRelaySession(bot, url)
+  const subscriptions = session.groups
   let changed = false
   for (const key of Object.keys(subscriptions)) {
     if (wanted.has(key)) continue
     send(socket, ['CLOSE', key])
     delete subscriptions[key]
-    if (socket.authKeys) delete socket.authKeys[key]
+    delete session.authKeys[key]
     changed = true
   }
   const since = now() - 3 * 86400
@@ -654,25 +723,28 @@ function syncGroups(bot, url) {
   }
   if (changed) {
     subscribeGroupProfiles(socket, groups)
-    save(bot)
+    saveRelaySession(bot, url, session)
   }
   authenticateNext(bot, url)
 }
 
 function syncConnectedGroups(bot, origin) {
   if (bot.sockets[origin]?.id) syncGroups(bot, origin)
-  for (const url of bot.relays) {
+  // Large relay lists already have a separate minute job for each relay.
+  // Leave their remaining subscriptions to those jobs.
+  if (bot.relays.length > 3) return
+  for (const url of bot.relays)
     if (url !== origin && bot.sockets[url]?.id) syncGroups(bot, url)
-  }
 }
 
 // Send one proof per callback. The relay's OK drives the next key so large
 // memberships don't use one invocation's entire WASM fuel allowance.
 function authenticateNext(bot, url) {
   const socket = bot.sockets[url]
-  if (!socket.challenge) return
-  const auth = socket.authKeys
-  const keys = [bot.pub, ...Object.keys(socket.groups || {})]
+  const session = readRelaySession(bot, url)
+  if (!session.challenge) return
+  const auth = session.authKeys
+  const keys = [bot.pub, ...Object.keys(session.groups)]
   const clock = now()
   const key =
     keys.find(key => !auth[key]) ||
@@ -685,37 +757,39 @@ function authenticateNext(bot, url) {
   if (!secret) return
   const unsigned = crypto.buildAuthEvent({
     relay: url,
-    challenge: socket.challenge
+    challenge: session.challenge
   }).eventJson
   const event = JSON.parse(
     crypto.signEvent({eventJson: unsigned, privateKey: secret}).eventJson
   )
   auth[key] = {id: event.id, retryAt: clock + 60}
-  save(bot)
+  saveRelaySession(bot, url, session)
   send(socket, ['AUTH', event])
 }
 
 function handleAuthResult(bot, url, id, accepted, reason) {
   const socket = bot.sockets[url]
-  const key = Object.keys(socket.authKeys || {}).find(
-    key => socket.authKeys[key]?.id === id
+  const session = readRelaySession(bot, url)
+  const key = Object.keys(session.authKeys).find(
+    key => session.authKeys[key]?.id === id
   )
   if (!key) return false
   if (accepted) {
-    socket.authKeys[key] = true
+    session.authKeys[key] = true
     if (key === bot.pub) {
       delete socket.resubscribe
       subscribe(bot, url)
       if (bot.running) {
         send(socket, ['EVENT', bot.advertisement])
-        if (Object.keys(socket.groups || {}).length)
+        if (Object.keys(session.groups).length)
           subscribeGroupProfiles(socket, activeGroups(bot))
       }
       sendMetadata(bot, url, true)
     } else {
-      socket.groups[key] = true
+      session.groups[key] = true
       subscribeGroup(socket, key)
     }
+    saveRelaySession(bot, url, session)
   }
   if (!accepted) {
     const identity = key === bot.pub ? 'bot' : 'group'
@@ -774,6 +848,7 @@ function maintainStopped(bot) {
   save(bot)
   const id = host.websocketOpen({url, name: url}).connectionId
   if (id !== bot.sockets[url]?.id) {
+    forgetSocket(bot, url)
     bot.sockets[url] = {id}
     save(bot)
   }
@@ -855,6 +930,7 @@ function connectRelay(bot, url) {
   const id = host.websocketOpen({url, name: url}).connectionId
   let socket = bot.sockets[url]
   if (id !== socket?.id) {
+    forgetSocket(bot, url)
     socket = bot.sockets[url] = {id, resubscribe: true}
   }
   if (socket.resubscribe) {
@@ -1344,7 +1420,7 @@ export function relayEvent(input) {
         'connection closed (' + message.code + ')',
         message.reason
       )
-    delete bot.sockets[url]
+    forgetSocket(bot, url)
     save(bot)
     return ok({})
   }
@@ -1362,10 +1438,11 @@ export function relayEvent(input) {
   }
   if (!Array.isArray(frame)) return ok({})
   const socket = bot.sockets[url]
+  const session = readRelaySession(bot, url)
   if (frame[0] === 'CLOSED') {
     const sub = frame[1]
     const label =
-      socket.groups?.[sub] !== undefined && hexKey.test(sub)
+      session.groups[sub] !== undefined && hexKey.test(sub)
         ? 'private group'
         : sub === 'chat'
           ? 'DM'
@@ -1409,7 +1486,7 @@ export function relayEvent(input) {
       handleEvent(bot, url, value, bot.pub)
     else if (
       hexKey.test(sub) &&
-      socket.groups?.[sub] !== undefined &&
+      session.groups[sub] !== undefined &&
       value?.kind === 1059
     )
       handleEvent(bot, url, value, sub)
@@ -1423,9 +1500,9 @@ export function relayEvent(input) {
     if (sub === 'chat' || (sub === 'rooms' && bot.rooms.length)) {
       socket.resubscribe = true
       save(bot)
-    } else if (hexKey.test(sub) && socket.groups?.[sub]) {
-      socket.groups[sub] = false
-      save(bot)
+    } else if (hexKey.test(sub) && session.groups[sub]) {
+      session.groups[sub] = false
+      saveRelaySession(bot, url, session)
     }
   }
   if (
@@ -1434,9 +1511,9 @@ export function relayEvent(input) {
     sub.length &&
     sub.length <= 512
   ) {
-    if (socket.challenge !== sub) {
-      socket.challenge = sub
-      socket.authKeys = {}
+    if (session.challenge !== sub) {
+      session.challenge = sub
+      session.authKeys = {}
     }
     authenticateNext(bot, url)
   }

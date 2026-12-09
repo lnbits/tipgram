@@ -1,0 +1,24 @@
+{
+  "operations": [
+    {
+      "op": "create_table",
+      "table": "relay_sessions",
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "value_json",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "closing",
+          "type": "boolean",
+          "default": false
+        }
+      ]
+    }
+  ]
+}

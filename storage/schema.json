@@ -1,5 +1,5 @@
 {
-  "version": 5,
+  "version": 6,
   "tables": {
     "bots": {
       "fields": [
@@ -147,6 +147,24 @@
         },
         {
           "name": "failed",
+          "type": "boolean",
+          "default": false
+        }
+      ]
+    },
+    "relay_sessions": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "string"
+        },
+        {
+          "name": "value_json",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "closing",
           "type": "boolean",
           "default": false
         }
